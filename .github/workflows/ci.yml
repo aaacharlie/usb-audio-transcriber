@@ -10,7 +10,7 @@ on:
     - cron: '23 5 * * 1'
 
 jobs:
-  checks:
+  test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -45,3 +45,17 @@ jobs:
       - name: Decode audio with the installed dependencies
         run: |
           "$(pipx environment --value PIPX_LOCAL_VENVS)/usb-audio-transcriber/bin/python" .github/decode-check.py
+
+  # The repository's merge rule requires a check named exactly "checks". The
+  # test job runs once per Python version and reports as "test (3.12)" and
+  # "test (3.14)", so this job gives the rule its one name: green only when
+  # every version passed.
+  checks:
+    runs-on: ubuntu-latest
+    needs: test
+    if: always()
+    steps:
+      - name: Every Python version passed
+        run: |
+          echo "test job result: ${{ needs.test.result }}"
+          test "${{ needs.test.result }}" = "success"
