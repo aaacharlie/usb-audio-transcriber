@@ -50,7 +50,7 @@ class DuplicatePurgeTests(unittest.TestCase):
                 )
                 connection.commit()
             with mock.patch.object(ingest, "find_candidates", return_value=[source]), \
-                    mock.patch.object(ingest, "stable", return_value=True):
+                    mock.patch.object(ingest, "SETTLE_SECONDS", 0):
                 self.assertEqual(ingest.main(), 0)
 
             self.assertTrue(source.exists())
@@ -84,7 +84,7 @@ class DuplicatePurgeTests(unittest.TestCase):
                 )
                 connection.commit()
             with mock.patch.object(ingest, "find_candidates", return_value=[source]), \
-                    mock.patch.object(ingest, "stable", return_value=True), \
+                    mock.patch.object(ingest, "SETTLE_SECONDS", 0), \
                     mock.patch.object(ingest, "removable_device", return_value=True):
                 self.assertEqual(ingest.main(), 0)
 
@@ -106,7 +106,7 @@ class DuplicatePurgeTests(unittest.TestCase):
             }
             ingest = load_ingest(config)
             with mock.patch.object(ingest, "find_candidates", return_value=[source]), \
-                    mock.patch.object(ingest, "stable", return_value=True), \
+                    mock.patch.object(ingest, "SETTLE_SECONDS", 0), \
                     mock.patch.object(
                         ingest.os, "symlink", side_effect=OSError("disk full")
                     ):
@@ -115,7 +115,7 @@ class DuplicatePurgeTests(unittest.TestCase):
 
             self.assertTrue(source.exists())
             with mock.patch.object(ingest, "find_candidates", return_value=[source]), \
-                    mock.patch.object(ingest, "stable", return_value=True), \
+                    mock.patch.object(ingest, "SETTLE_SECONDS", 0), \
                     mock.patch.object(ingest, "removable_device", return_value=True):
                 self.assertEqual(ingest.main(), 0)
 
@@ -153,7 +153,7 @@ class DuplicatePurgeTests(unittest.TestCase):
                 )
                 connection.commit()
             with mock.patch.object(ingest, "find_candidates", return_value=[source]), \
-                    mock.patch.object(ingest, "stable", return_value=True):
+                    mock.patch.object(ingest, "SETTLE_SECONDS", 0):
                 self.assertEqual(ingest.main(), 0)
 
             self.assertTrue(source.exists())
@@ -187,7 +187,7 @@ class DuplicateRepairTests(unittest.TestCase):
                 )
                 connection.commit()
             with mock.patch.object(ingest, "find_candidates", return_value=[source]), \
-                    mock.patch.object(ingest, "stable", return_value=True):
+                    mock.patch.object(ingest, "SETTLE_SECONDS", 0):
                 self.assertEqual(ingest.main(), 0)
 
             self.assertTrue(source.exists())
@@ -228,7 +228,7 @@ class SensitiveFileModeTests(unittest.TestCase):
             }
             ingest = load_ingest(config)
             with mock.patch.object(ingest, "find_candidates", return_value=[source]), \
-                    mock.patch.object(ingest, "stable", return_value=True):
+                    mock.patch.object(ingest, "SETTLE_SECONDS", 0):
                 self.assertEqual(ingest.main(), 0)
 
             archived = next((root / "archive").rglob("*.wav"))
@@ -252,7 +252,7 @@ class SensitiveFileModeTests(unittest.TestCase):
             }
             ingest = load_ingest(config)
             with mock.patch.object(ingest, "find_candidates", return_value=[source]), \
-                    mock.patch.object(ingest, "stable", return_value=True), \
+                    mock.patch.object(ingest, "SETTLE_SECONDS", 0), \
                     mock.patch.object(ingest, "removable_device", return_value=True), \
                     mock.patch.object(
                         ingest.os, "fsync", side_effect=OSError("sync failed")
@@ -292,7 +292,7 @@ class QueueConflictTests(unittest.TestCase):
                 with mock.patch.object(
                             ingest, "find_candidates", return_value=[source]
                         ), \
-                        mock.patch.object(ingest, "stable", return_value=True):
+                        mock.patch.object(ingest, "SETTLE_SECONDS", 0):
                     self.assertEqual(ingest.main(), 0)
 
             self.assertTrue(stale.is_symlink())
@@ -340,7 +340,7 @@ class DuplicateEfficiencyTests(unittest.TestCase):
 
             with mock.patch.object(ingest, "sha256", counting_sha256), \
                     mock.patch.object(ingest, "find_candidates", return_value=[source]), \
-                    mock.patch.object(ingest, "stable", return_value=True):
+                    mock.patch.object(ingest, "SETTLE_SECONDS", 0):
                 self.assertEqual(ingest.main(), 0)
 
             self.assertEqual(hashed, [source])
@@ -383,7 +383,7 @@ class ConnectionLifetimeTests(unittest.TestCase):
                         self.tracking_connect(connections)
                     ), \
                     mock.patch.object(ingest, "find_candidates", return_value=[source]), \
-                    mock.patch.object(ingest, "stable", return_value=True), \
+                    mock.patch.object(ingest, "SETTLE_SECONDS", 0), \
                     mock.patch.object(
                         ingest.os, "symlink", side_effect=OSError("disk full")
                     ):
@@ -509,7 +509,7 @@ class WatchDirTests(unittest.TestCase):
             ingest.MOUNT_ROOTS = []
 
             self.assertEqual(ingest.find_watch_candidates(), [memo])
-            with mock.patch.object(ingest, "stable", return_value=True):
+            with mock.patch.object(ingest, "SETTLE_SECONDS", 0):
                 self.assertEqual(ingest.main(), 0)
 
             archived = list((root / "archive").rglob("*.m4a"))
@@ -529,7 +529,7 @@ class WatchDirTests(unittest.TestCase):
                 self.config_for(root, WATCH_DIRS=str(sync), PURGE_DEVICE="1")
             )
             ingest.MOUNT_ROOTS = []
-            with mock.patch.object(ingest, "stable", return_value=True):
+            with mock.patch.object(ingest, "SETTLE_SECONDS", 0):
                 self.assertEqual(ingest.main(), 0)
                 self.assertTrue(memo.exists(), "new import must not purge a watched source")
                 self.assertEqual(ingest.main(), 0)

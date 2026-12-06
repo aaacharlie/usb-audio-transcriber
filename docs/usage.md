@@ -68,8 +68,27 @@ The Markdown note is written separately under `VAULT_DIR` and includes YAML meta
 `.complete.json` completion marker is written last, after the sidecars and the
 note; a pass counts as finished—and its queue entry is removed—only once the
 marker exists. Recordings with no detected speech still produce all four
-outputs, with `"status": "no_speech"`. Delete a recording's `.complete.json`
-(and any stale sidecars) to force a fresh transcription pass.
+outputs, with `"status": "no_speech"`.
+
+To transcribe a recording again (after switching the model profile, say), queue
+it by its name in the archive; `*` and `?` are wildcards, so a date prefix redoes
+a whole day:
+
+```bash
+~/.local/share/usb-audio-transcriber/venv/bin/python \
+  ~/.local/share/usb-audio-transcriber/bin/transcribe.py --redo '20261206-*'
+# pipx install: usb-audio-transcriber transcribe --redo '20261206-*'
+```
+
+The next cycle transcribes it afresh. The earlier note stays in the vault beside
+the new one; `sessions.py rebuild --date 2026-12-06` refreshes that day's
+session notes.
+
+A recording that cannot be transcribed (a truncated file, an unknown codec)
+does not stop the others. After three failed attempts it is set aside: the
+panel lists it as failed, its session note says so, and it is tried again once
+a day. `transcribe.py --forget-failures` (or **Retry failed recordings** on the
+panel's Tools page) tries it on the next cycle instead.
 
 For `WHISPER_MODEL_PROFILE=both`, artifacts are model-labelled:
 
@@ -113,7 +132,7 @@ $PYTHON $APP/bin/sessions.py retry                       # add summaries to note
 $PYTHON $APP/bin/sessions.py rebuild --date 2026-09-05   # forget and regenerate one day
 ```
 
-`retry` is the command to run after configuring a summary backend, or after a summary failed because the tool, the network, or the provider was down. `rebuild` regroups a day from scratch, which is how to merge a late recording into the session it belongs to.
+`retry` is the command to run after configuring a summary backend, or after a summary failed because the tool, the network, or the provider was down. `rebuild` regroups a day from scratch, which is how to merge a late recording into the session it belongs to; the regenerated notes are summarized again, and a day whose notes have summaries is left alone when no summary backend is usable. `summarize` and `retry` exit with status 1 when a summary failed, so the panel shows such a run as failed.
 
 To change the prompt, copy `prompts/session-summary.md` somewhere, edit it (keep the `{subject}` placeholder), and point `SESSION_PROMPT_FILE` at it.
 

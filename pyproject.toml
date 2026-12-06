@@ -26,6 +26,9 @@ classifiers = [
 ]
 dependencies = [
     "faster-whisper>=1.2.1,<2",
+    # faster-whisper 1.2.1 passes av.open() an option that PyAV 19 removed:
+    # with av 19 every recording fails. Lift the cap when faster-whisper does.
+    "av>=11,<19",
     "requests>=2.31",
 ]
 

@@ -28,7 +28,7 @@ The systemd and desktop templates have two placeholders, `@CYCLE_COMMAND@` and `
 
 ## Local checks
 
-The CI workflow uses Python 3.12 and runs:
+The CI workflow runs on Python 3.12 and 3.14:
 
 ```bash
 python3 -m py_compile bin/*.py usb_audio_transcriber/*.py
@@ -36,7 +36,13 @@ bash -n install.sh uninstall.sh bootstrap.sh bin/run-cycle.sh
 python3 -m unittest discover -s tests -v
 ```
 
-CI also builds the package and installs the wheel with pipx. Locally:
+CI also builds the package, installs the wheel with pipx, and decodes a moment
+of silence inside that environment (`.github/decode-check.py`, the doctor's own
+self-test). The workflow runs on every push and every Monday: the dependencies
+are installed at their newest allowed versions, so a release that breaks
+decoding turns CI red even when nobody pushes. That is how the PyAV 19 break of
+September 2026 would have been found; when it happens, cap the dependency in
+`pyproject.toml` and `requirements.txt` and cut a release. Locally:
 
 ```bash
 python3 -m pip install build

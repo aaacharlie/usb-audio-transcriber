@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pipeline_config import ROOT, has_display, load, quote
+from pipeline_config import ROOT, has_display, lines_of, load, quote
 
 OBSIDIAN_CONFIGS = (
     ".config/obsidian/obsidian.json",                                 # native package
@@ -100,7 +100,7 @@ def write_config(path, updates):
     first line and loses the rest, since load() honours the last one.
     """
     path = Path(path)
-    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    lines = lines_of(path.read_text(encoding="utf-8")) if path.exists() else []
     rendered = {key: quote(value) for key, value in updates.items()}
     remaining = dict(rendered)
     output = []

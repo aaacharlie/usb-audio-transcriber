@@ -200,9 +200,25 @@ def parse_note(text):
     return blocks
 
 
+def library_marks(status):
+    """Two values that change when the recordings list, or the sessions list,
+    would show something new: the windows reload the list when one differs."""
+    counts = (status or {}).get("counts") or {}
+    progress = (status or {}).get("progress") or {}
+    return ((counts.get("recordings"), (status or {}).get("queued"), bool(progress.get("active"))),
+            (counts.get("sessions"), counts.get("summarized")))
+
+
+def changed_values(current, initial):
+    """The settings to save: only the fields edited in this window, so a form
+    that was loaded a while ago does not write old values over newer ones."""
+    return {key: value for key, value in current.items() if initial.get(key) != value}
+
+
 def highlight_markup(text, escape):
     """Search hits mark matched words with [brackets]; show them bold."""
-    return re.sub(r"\[([^\]]+)\]", lambda m: "<b>" + escape(m.group(1)) + "</b>",
+    # The whole text is escaped once; escaping the match again showed "don&apos;t".
+    return re.sub(r"\[([^\]]+)\]", lambda m: "<b>" + m.group(1) + "</b>",
                   escape(text).replace("&#91;", "[").replace("&#93;", "]"))
 
 
@@ -282,7 +298,10 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
         if not ok:
             return False
         adjustment = scrolled.get_vadjustment()
-        adjustment.set_value(min(bounds.get_y() - 12, adjustment.get_upper() - adjustment.get_page_size()))
+        # The bounds are relative to what is visible now, so the present scroll
+        # position is added; without it a scrolled page jumped to the wrong place.
+        adjustment.set_value(min(adjustment.get_value() + bounds.get_y() - 12,
+                                 adjustment.get_upper() - adjustment.get_page_size()))
         return False
 
     def page_box():
@@ -484,6 +503,9 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             self.pages = {}
             self.failures = 0
             self.status_pending = False
+            self.library_seen = None
+            self.notes_seen = None
+            self.initial_values = {}
             self.build()
             if page:
                 self.show_page(page)
@@ -732,6 +754,14 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             self.set_state(*headline(status, running["label"] if running else None))
             self.render_home()
             self.fill_backend_picker()
+            # The lists follow the pipeline: when a cycle imports, transcribes, or
+            # writes a session note, the counts change and the lists load again.
+            library, notes = library_marks(status)
+            if self.library_seen not in (None, library):
+                self.load_recordings()
+            if self.notes_seen not in (None, notes) and not running:
+                self.load_sessions()
+            self.library_seen, self.notes_seen = library, notes
 
         def start_job(self, kind, params):
             def done(job, error):
@@ -903,9 +933,16 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
         def fill_recordings(self, listbox, rows):
             clear(listbox)
             for item in rows:
-                row = Adw.ActionRow(title=esc(item["name"]),
-                                    subtitle=f"imported {when(item.get('imported_at'))}")
-                row.add_suffix(pill("transcribed", "ok") if item.get("complete") else pill("waiting", "warn"))
+                subtitle = f"imported {when(item.get('imported_at'))}"
+                if item.get("complete"):
+                    state = pill("transcribed", "ok")
+                elif item.get("failed"):
+                    state = pill("failed", "bad")
+                    subtitle += f" · {item['failed']}"
+                else:
+                    state = pill("waiting", "warn")
+                row = Adw.ActionRow(title=esc(item["name"]), subtitle=esc(subtitle))
+                row.add_suffix(state)
                 if item.get("note"):
                     row.add_suffix(button(item.get("note_name") or "Note",
                                           lambda i=item: self.view_note(i["note"])))
@@ -1021,6 +1058,7 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
                     widget.add(self.make_field(field, values.get(field["key"], "")))
                 self.settings_box.append(widget)
                 self.settings_groups.append(widget)
+            self.initial_values = {key: getter() for key, getter in self.fields.items()}
 
         def make_field(self, field, value):
             key, kind = field["key"], field["type"]
@@ -1091,7 +1129,11 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
         def save_settings(self):
             if not self.fields:
                 return
-            values = {key: getter() for key, getter in self.fields.items()}
+            values = changed_values({key: getter() for key, getter in self.fields.items()},
+                                    self.initial_values)
+            if not values:
+                self.toast("Nothing was changed.")
+                return
 
             def done(reply, error):
                 if error:
@@ -1103,7 +1145,9 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
                                                     "\n".join(f"• {f}" for f in failures))
                     self.settings_failures.set_visible(True)
                     return
-                self.settings_failures.set_visible(False)
+                notice = (reply or {}).get("notice")
+                self.settings_failures.set_text(notice or "")
+                self.settings_failures.set_visible(bool(notice))
                 self.toast("Settings saved.")
                 self.load_settings()
                 self.refresh_status()
@@ -1152,6 +1196,12 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             index = group("Search index", "Rebuilt every cycle; refresh by hand after copying notes around.")
             index.set_header_suffix(button("Refresh the index", lambda: self.start_job("index", {})))
             box.append(index)
+            failed = group("Failed recordings",
+                           "A recording that fails three times is set aside and tried again once a day. "
+                           "This tries them on the next cycle instead.")
+            failed.set_header_suffix(button("Retry failed recordings",
+                                            lambda: self.start_job("retry-failed", {})))
+            box.append(failed)
             models = group("Whisper models")
             self.profile_picker = Adw.ComboRow(title="Profile", subtitle="fast is distil-large-v3, accurate is large-v3")
             self.profile_picker.set_model(Gtk.StringList.new(PROFILES))

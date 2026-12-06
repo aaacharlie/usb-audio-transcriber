@@ -194,6 +194,11 @@
           <button class="btn" data-job="index">Refresh the index</button>
         </div>
         <div class="card">
+          <h2>Failed recordings</h2>
+          <p class="hint">A recording that fails three times is set aside and tried again once a day. This tries them on the next cycle instead.</p>
+          <button class="btn" data-job="retry-failed">Retry failed recordings</button>
+        </div>
+        <div class="card">
           <h2>Whisper models</h2>
           <div class="row">
             <select id="cache-profile" style="width:auto"><option value="fast">fast</option><option value="accurate">accurate</option><option value="both">both</option></select>
@@ -282,6 +287,18 @@
     $("btn-pause").disabled = !s.systemd;
     renderHome();
     fillBackendPicker();
+    // The lists follow the pipeline: when a cycle imports, transcribes, or
+    // writes a session note, the counts change and the lists are loaded again.
+    const c = s.counts || {};
+    const library = [c.recordings, s.queued, !!p.active].join("|");
+    const notes = [c.sessions, c.summarized].join("|");
+    if (state.librarySeen !== undefined && state.librarySeen !== library) {
+      loadRecordings("home-recordings");
+      if (document.querySelector("#view-recordings.active")) loadRecordings("recordings-table");
+    }
+    if (state.notesSeen !== undefined && state.notesSeen !== notes && !state.pollJobs
+        && document.querySelector("#view-sessions.active")) loadSessions();
+    state.librarySeen = library; state.notesSeen = notes;
   }
   function setPill(kind, text) { $("status-dot").className = "dot " + kind; $("status-text").textContent = text; }
 
@@ -324,7 +341,7 @@
     const limit = target === "home-recordings" ? 8 : rows.length;
     $(target).innerHTML = `<table><tr><th>Recording</th><th>Imported</th><th>Status</th><th>Note</th></tr>` +
       rows.slice(0, limit).map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(when(r.imported_at))}</td>
-        <td>${r.complete ? '<span class="tag ok">transcribed</span>' : '<span class="tag warn">waiting</span>'}</td>
+        <td>${r.complete ? '<span class="tag ok">transcribed</span>' : r.failed ? `<span class="tag bad" title="${esc(r.failed)}">failed</span>` : '<span class="tag warn">waiting</span>'}</td>
         <td>${r.note ? `<a class="wiki" data-note="${esc(r.note)}">${esc(r.note_name)}</a>` : ""}</td></tr>`).join("") + "</table>";
   }
 
@@ -384,6 +401,9 @@
     $("settings-path").textContent = "Saved to " + path + ". Changes apply on the next cycle.";
     $("settings-form").innerHTML = settings.map((section) => `<div class="card" style="margin-bottom:14px"><h2>${esc(section.title)}</h2>` +
       section.fields.map((f) => field(f, values[f.key] || "")).join("") + "</div>").join("");
+    // Only what is changed here is saved, so a form left open does not write
+    // back old values over changes made elsewhere meanwhile.
+    document.querySelectorAll("#settings-form [data-key]").forEach((el) => el.dataset.initial = el.value);
   }
   function field(f, value) {
     const id = "f-" + f.key;
@@ -397,12 +417,16 @@
   }
   $("btn-save").addEventListener("click", async () => {
     const values = {};
-    document.querySelectorAll("#settings-form [data-key]").forEach((el) => values[el.dataset.key] = el.value);
+    document.querySelectorAll("#settings-form [data-key]").forEach((el) => {
+      if (el.value !== el.dataset.initial) values[el.dataset.key] = el.value;
+    });
     $("settings-result").innerHTML = "";
+    if (!Object.keys(values).length) return toast("Nothing was changed.");
     let reply;
     try { reply = await api("/api/config", { method: "POST", body: { values } }); } catch (e) { $("settings-result").innerHTML = `<p class="failures">${esc(e.message)}</p>`; return; }
     if (reply.failures) { $("settings-result").innerHTML = `<div class="card"><b class="failures">Not saved. The doctor found:</b><ul>${reply.failures.map((f) => `<li>${esc(f)}</li>`).join("")}</ul></div>`; return; }
     toast("Settings saved."); state.settings = null; loadSettings(); refreshStatus();
+    if (reply.notice) $("settings-result").innerHTML = `<div class="card"><p class="hint">${esc(reply.notice)}</p></div>`;
   });
   $("btn-vault").addEventListener("click", async () => {
     let vaults;

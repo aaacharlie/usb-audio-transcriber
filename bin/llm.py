@@ -55,10 +55,20 @@ class HttpBackend:
                           "max_tokens": max_tokens},
                     timeout=self.timeout,
                 )
-                response.raise_for_status()
+                if response.status_code >= 400:
+                    # The server's own words ("model not found", "insufficient
+                    # credits") are the useful part of the error.
+                    detail = " ".join((response.text or "").split())[:300]
+                    error = RuntimeError(f"{self.kind} server answered "
+                                         f"{response.status_code}: {detail or 'no explanation'}")
+                    # Asking again cannot fix a refused request; a busy or failing
+                    # server (5xx, 408, 429) may answer the next time.
+                    error.permanent = (response.status_code < 500
+                                       and response.status_code not in (408, 425, 429))
+                    raise error
                 return response.json()["choices"][0]["message"]["content"].strip()
             except Exception as exc:
-                if attempt == self.attempts - 1:
+                if getattr(exc, "permanent", False) or attempt == self.attempts - 1:
                     raise
                 log(f"  LLM retry {attempt + 1} ({exc})")
                 time.sleep(3 * (attempt + 1))

@@ -34,7 +34,7 @@ bin/ingest.py -- SHA-256 deduplication and verified copy
 
 | Component | Responsibility |
 | --- | --- |
-| `bin/ingest.py` | Discover recorder files and watched-folder audio, wait for stable file size, hash, archive, verify, deduplicate, and enqueue |
+| `bin/ingest.py` | Discover recorder files and watched-folder audio, skip files already handled (same path, size, and modification time), wait once for the rest to stop changing, hash, archive, verify, deduplicate, and enqueue |
 | `bin/transcribe.py` | Load configured faster-whisper model profiles, transcribe queued recordings, optionally summarize, and write notes |
 | `bin/sessions.py` | Group completed recordings into sessions by time gap, write session notes with wikilinks and a combined transcript, and optionally summarize the session |
 | `bin/search.py` | Full-text search over every transcript segment; keeps an FTS5 index in the state database fresh from the JSON sidecars |
@@ -69,5 +69,5 @@ bin/ingest.py -- SHA-256 deduplication and verified copy
 2. Archived recordings remain under `ARCHIVE_DIR` after transcription.
 3. Each finished pass writes a `.complete.json` marker after its sidecars and note; queue symlinks are removed only after every configured pass has written durable outputs and its marker.
 4. Transcript artifacts next to the archived audio and Markdown notes in `VAULT_DIR` remain until the user removes them.
-5. Session notes in `VAULT_DIR` are written once per session and never rewritten automatically; `sessions.py retry` fills in a missing summary in place and `sessions.py rebuild --date` regenerates a day on request.
+5. Session notes in `VAULT_DIR` are written once per session. The only automatic rewrite adds a summary whose first attempt failed (a few retries over the following hours); `sessions.py retry` fills in a missing summary in place and `sessions.py rebuild --date` regenerates a day on request.
 6. Downloaded model weights remain in the Hugging Face cache until removed with `model-cache.py` or another cache-management tool.

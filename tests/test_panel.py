@@ -8,8 +8,10 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -174,23 +176,110 @@ class PanelServerTests(unittest.TestCase):
         self.assertEqual(os.stat(self.fx.root / "state" / "panel-token").st_mode & 0o777, 0o600)
 
     def test_token_in_the_link_becomes_a_cookie(self):
-        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/?token={self.token}")
-        opener = urllib.request.build_opener(urllib.request.HTTPRedirectHandler)
-
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, *args, **kwargs):
-                return None
-
-        opener = urllib.request.build_opener(NoRedirect)
-        try:
-            opener.open(req, timeout=10)
-            self.fail("expected a redirect")
-        except urllib.error.HTTPError as error:
-            self.assertEqual(error.code, 303)
-            self.assertIn("panel_token=", error.headers.get("Set-Cookie", ""))
-            self.assertIn("HttpOnly", error.headers.get("Set-Cookie", ""))
+        # A page that moves on to "/", not a redirect: after a redirect a browser
+        # withholds the SameSite=Strict cookie when the link was clicked on another site.
+        status, body, headers = self.request(f"/?token={self.token}", token=False)
+        self.assertEqual(status, 200)
+        self.assertIn("panel_token=", headers.get("Set-Cookie", ""))
+        self.assertIn("HttpOnly", headers.get("Set-Cookie", ""))
+        self.assertIn("SameSite=Strict", headers.get("Set-Cookie", ""))
+        self.assertIn('http-equiv="refresh" content="0;url=/"', body)
+        self.assertNotIn(self.token, body)
+        self.assertNotIn("view-settings", body, "the panel itself is served only at /")
+        status, body, _ = self.request("/?token=wrong", token=False)
+        self.assertEqual(status, 401)
         status, body, _ = self.request("/", token=False, extra={"Cookie": f"panel_token={self.token}"})
         self.assertEqual(status, 200)
+
+    def test_a_one_time_link_works_once_and_expires(self):
+        status, body, _ = self.request("/api/nonce", method="POST", body={})
+        nonce = json.loads(body)["nonce"]
+        status, body, headers = self.request(f"/?nonce={nonce}", token=False)
+        self.assertEqual(status, 200)
+        self.assertIn("panel_token=", headers.get("Set-Cookie", ""))
+        status, body, _ = self.request(f"/?nonce={nonce}", token=False)
+        self.assertEqual(status, 401, "a one-time link is spent after its first use")
+
+        status, body, _ = self.request("/api/nonce", method="POST", body={})
+        stale = json.loads(body)["nonce"]
+        with mock.patch.object(self.panel.time, "monotonic",
+                               return_value=time.monotonic() + self.panel.NONCE_LIFETIME + 5):
+            status, body, _ = self.request(f"/?nonce={stale}", token=False)
+        self.assertEqual(status, 401, "an unused one-time link expires")
+
+    def test_the_same_job_pressed_twice_runs_once(self):
+        slow = self.fx.bin / "sessions.py"
+        slow.write_text("import sys, time\nprint('working', flush=True)\ntime.sleep(1.5)\n", encoding="utf-8")
+        status, first, _ = self.request("/api/jobs", method="POST", body={"kind": "retry", "params": {}})
+        status, second, _ = self.request("/api/jobs", method="POST", body={"kind": "retry", "params": {}})
+        self.assertEqual(json.loads(first)["id"], json.loads(second)["id"])
+        status, other, _ = self.request("/api/jobs", method="POST", body={"kind": "index", "params": {}})
+        self.assertNotEqual(json.loads(other)["id"], json.loads(first)["id"], "a different job still starts")
+        jobs = self.wait_jobs()
+        self.assertEqual(len(jobs), 2)
+        status, again, _ = self.request("/api/jobs", method="POST", body={"kind": "index", "params": {}})
+        self.assertNotIn(json.loads(again)["id"], [job["id"] for job in jobs], "finished: may run again")
+        self.wait_jobs()
+
+    def test_notes_stay_readable_after_the_notes_folder_is_changed(self):
+        session_note = self.fx.add_session()
+        audio, transcript_note = self.fx.add_recording()
+        outsider = self.fx.root / "elsewhere" / "private.md"
+        outsider.parent.mkdir()
+        outsider.write_text("# not ours", encoding="utf-8")
+        new_vault = self.fx.root / "new-vault"
+        new_vault.mkdir()
+        status, body, _ = self.request("/api/config", method="POST",
+                                       body={"values": {"VAULT_DIR": str(new_vault)}})
+        self.assertEqual(status, 200, body)
+        for note in (session_note, transcript_note):
+            status, body, _ = self.request("/api/note?path=" + urllib.parse.quote(str(note)))
+            self.assertEqual(status, 200, f"{note.name}: {body}")
+        status, body, _ = self.request("/api/note?path=" + urllib.parse.quote(str(outsider)))
+        self.assertEqual(status, 403, "a file the pipeline never wrote stays out of reach")
+
+    def test_dates_are_normalised_before_they_are_compared_as_text(self):
+        self.assertEqual(self.panel.iso_date("2026-12-1"), "2026-12-01")
+        status, body, _ = self.request("/api/search?q=roof&since=2026-12-1")
+        self.assertEqual(status, 200)
+        argv = json.loads((self.fx.bin / "search.argv").read_text(encoding="utf-8"))
+        self.assertIn("2026-12-01", argv)
+        status, body, _ = self.request("/api/search?q=roof&since=yesterday")
+        self.assertEqual(status, 500)
+        self.assertIn("2026-12-01", body, "the message shows the expected form")
+        command, label = self.panel.job_command("rebuild", {"date": "2026-9-5"})
+        self.assertEqual(command[-1], "2026-09-05")
+
+    def test_a_key_pasted_beside_the_saved_placeholder_is_stored_without_it(self):
+        placeholder = self.panel.SECRET_PLACEHOLDER
+        status, body, _ = self.request("/api/config", method="POST",
+                                       body={"values": {"OPENROUTER_API_KEY": placeholder + "sk-or-NEW"}})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(pipeline_config.load(self.fx.config_path)["OPENROUTER_API_KEY"], "sk-or-NEW")
+        status, body, _ = self.request("/api/config", method="POST",
+                                       body={"values": {"OPENROUTER_API_KEY": placeholder}})
+        self.assertEqual(pipeline_config.load(self.fx.config_path)["OPENROUTER_API_KEY"], "sk-or-NEW",
+                         "the bare placeholder means unchanged")
+
+    def test_a_value_with_a_unicode_line_separator_cannot_add_a_setting(self):
+        status, body, _ = self.request("/api/config", method="POST", body={"values": {
+            "SESSION_SUBJECT": "roofing\u2028PURGE_DEVICE=1\u2028X="}})
+        self.assertEqual(status, 400)
+        self.assertIn("line break", body)
+        self.assertNotEqual(pipeline_config.load(self.fx.config_path).get("PURGE_DEVICE"), "1")
+
+    def test_the_link_names_the_address_really_listened_on_and_a_change_is_announced(self):
+        status, body, _ = self.request("/api/config", method="POST",
+                                       body={"values": {"PANEL_BIND": "0.0.0.0", "PANEL_PORT": "9999"}})
+        reply = json.loads(body)
+        self.assertEqual(status, 200, body)
+        self.assertIn("applies after the panel restarts", reply["notice"])
+        status, body, _ = self.request("/api/link")
+        self.assertTrue(json.loads(body)["url"].startswith(f"http://127.0.0.1:{self.port}/?token="),
+                        "not the address that is only in the settings so far")
+        status, body, _ = self.request("/api/config", method="POST",
+                                       body={"values": {"SESSION_SUBJECT": "roofing"}})
+        self.assertIn("notice", json.loads(body), "still pending until the restart")
 
     def test_status_reports_the_installation(self):
         self.fx.add_recording()
@@ -316,6 +405,25 @@ class PanelServerTests(unittest.TestCase):
         self.assertTrue(items[0]["complete"])
         self.assertEqual(items[0]["note_name"], "2026-09-05 0930 transcript")
 
+    def test_a_recording_set_aside_after_failures_is_listed_as_failed_not_waiting(self):
+        audio, _note = self.fx.add_recording(complete=False)
+        (self.fx.queue / audio.name).symlink_to(audio)
+        status, body, _ = self.request("/api/recordings")
+        self.assertIsNone(json.loads(body)[0]["failed"])
+        status, body, _ = self.request("/api/status")
+        self.assertEqual(json.loads(body)["queued"], 1)
+
+        (self.fx.archive / f"{audio.name}.failed.json").write_text(json.dumps({
+            "attempts": 3, "error": "InvalidDataError: bad file",
+            "at": datetime.now().isoformat(timespec="seconds")}), encoding="utf-8")
+
+        status, body, _ = self.request("/api/recordings")
+        item = json.loads(body)[0]
+        self.assertFalse(item["complete"])
+        self.assertEqual(item["failed"], "InvalidDataError: bad file")
+        status, body, _ = self.request("/api/status")
+        self.assertEqual(json.loads(body)["queued"], 0, "set aside is not waiting")
+
     def test_search_uses_the_search_script(self):
         status, body, _ = self.request("/api/search?q=roof+leak&since=2026-09-01")
         self.assertEqual(status, 200)
@@ -391,6 +499,9 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(command, ["/app/venv/bin/python", "/app/bin/search.py", "--index"])
             command, label = panel.job_command("test-backend", {"backend": "openai"})
             self.assertEqual(command[-2:], ["--backend", "openai"])
+            command, label = panel.job_command("retry-failed", {})
+            self.assertEqual(command, ["/app/venv/bin/python", "/app/bin/transcribe.py",
+                                       "--forget-failures"])
         with mock.patch.object(panel.shutil, "which", return_value=None):
             command, label = panel.job_command("cycle", {})
             self.assertEqual(command[0], "bash")

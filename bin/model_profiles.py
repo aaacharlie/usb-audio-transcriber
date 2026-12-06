@@ -1,6 +1,8 @@
 """Supported faster-whisper model profiles and their Hugging Face cache paths."""
+import json
 import os
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 
@@ -89,6 +91,49 @@ def artifacts_complete(audio, profile, comparison=False):
     """Return whether sidecars and the final completion marker exist, under the
     current layout or the one the other profile setting would have used."""
     return completed_layout(audio, profile, comparison) is not None
+
+
+# A recording whose transcription keeps failing (a truncated file, a codec the
+# decoder rejects) is counted in "<audio>.failed.json". After MAX_ATTEMPTS it is
+# set aside: skipped for RETRY_AFTER_SECONDS, then tried once more, so a problem
+# that gets fixed (an update, a freed disk) heals by itself within a day.
+MAX_ATTEMPTS = 3
+RETRY_AFTER_SECONDS = 24 * 60 * 60
+
+
+def failure_path(audio):
+    audio = Path(audio)
+    return audio.with_name(f"{audio.name}.failed.json")
+
+
+def read_failure(audio):
+    """The failure record of a recording ({"attempts", "error", "at"}), or None."""
+    try:
+        record = json.loads(failure_path(audio).read_text(encoding="utf-8"))
+        record["attempts"] = int(record.get("attempts", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return record
+
+
+def gave_up(audio):
+    """The failure record once a recording has failed MAX_ATTEMPTS times, else None."""
+    record = read_failure(audio)
+    return record if record and record["attempts"] >= MAX_ATTEMPTS else None
+
+
+def set_aside(audio, now=None):
+    """Whether a recording that failed MAX_ATTEMPTS times is still waiting for
+    its next daily attempt."""
+    record = gave_up(audio)
+    if record is None:
+        return False
+    try:
+        last = datetime.fromisoformat(record.get("at", ""))
+    except (TypeError, ValueError):
+        return False
+    age = ((now or datetime.now()) - last).total_seconds()
+    return 0 <= age < RETRY_AFTER_SECONDS
 
 
 def directory_size(path):

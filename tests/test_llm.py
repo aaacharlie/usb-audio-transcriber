@@ -107,7 +107,10 @@ class HttpBackendTests(unittest.TestCase):
             if isinstance(outcome, Exception):
                 raise outcome
             reply = mock.Mock()
-            reply.raise_for_status = lambda: None
+            if isinstance(outcome, tuple):  # (status code, body) of a refusal
+                reply.status_code, reply.text = outcome
+                return reply
+            reply.status_code = 200
             reply.json = lambda: {"choices": [{"message": {"content": outcome}}]}
             return reply
 
@@ -139,6 +142,25 @@ class HttpBackendTests(unittest.TestCase):
                 mock.patch.object(llm.time, "sleep"):
             with self.assertRaisesRegex(RuntimeError, "c"):
                 backend.complete("p")
+
+    def test_a_refused_request_is_not_repeated_and_carries_the_servers_explanation(self):
+        fake, calls = self.fake_requests([(404, '{"error": "model \'llama9\' not found"}'), "never"])
+        backend = llm.HttpBackend("openai", "http://localhost/v1/chat/completions", "llama9")
+        with mock.patch.dict(sys.modules, {"requests": fake}), \
+                mock.patch.object(llm.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "answered 404: .*llama9.*not found"):
+                backend.complete("p")
+        self.assertEqual(len(calls), 1, "a 404 will not get better by asking again")
+        sleep.assert_not_called()
+
+    def test_a_busy_server_is_asked_again(self):
+        for status in (429, 503):
+            fake, calls = self.fake_requests([(status, "slow down"), "ok"])
+            backend = llm.HttpBackend("openrouter", llm.OPENROUTER_ENDPOINT, "m/x", key="k")
+            with mock.patch.dict(sys.modules, {"requests": fake}), \
+                    mock.patch.object(llm.time, "sleep"):
+                self.assertEqual(backend.complete("p"), "ok")
+            self.assertEqual(len(calls), 2)
 
 
 if __name__ == "__main__":

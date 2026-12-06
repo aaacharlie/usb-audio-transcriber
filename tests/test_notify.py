@@ -197,22 +197,31 @@ class TranscriberIntegrationTests(unittest.TestCase):
 
             class FailingModel:
                 def __init__(self, model_id, **kwargs):
-                    pass
-
-                def transcribe(self, path, **kwargs):
                     raise RuntimeError("model crashed")
 
             fake_module = types.SimpleNamespace(WhisperModel=FailingModel)
-            progress = []
+            progress = {}
             with mock.patch.dict(sys.modules, {"faster_whisper": fake_module}), \
                     mock.patch.object(module, "write_progress",
-                                      side_effect=lambda **u: progress.append(u)), \
+                                      side_effect=lambda **u: progress.update(u)), \
+                    mock.patch.object(module, "read_progress", side_effect=lambda: dict(progress)), \
                     mock.patch.object(module.notify, "send") as send:
                 with self.assertRaisesRegex(RuntimeError, "model crashed"):
                     module.run()
+                self.assertEqual(progress["phase"], "Transcription failed")
+                self.assertEqual(send.call_args.args[0], "Transcription failed")
+                self.assertEqual(send.call_count, 1)
 
-            self.assertEqual(progress[-1]["phase"], "Transcription failed")
-            self.assertEqual(send.call_args.args[0], "Transcription failed")
+                # The timer retries every minute: the same failure is not announced again...
+                with self.assertRaisesRegex(RuntimeError, "model crashed"):
+                    module.run()
+                self.assertEqual(send.call_count, 1)
+
+                # ...until six hours have passed, or the failure changes.
+                progress["failure_notified_at"] = "2026-01-01T00:00:00"
+                with self.assertRaisesRegex(RuntimeError, "model crashed"):
+                    module.run()
+                self.assertEqual(send.call_count, 2)
 
 
 if __name__ == "__main__":

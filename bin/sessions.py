@@ -19,7 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import notify
 from llm import backend_from_config, split_windows
-from model_profiles import artifact_path, completed_layout, profiles_for_config
+from model_profiles import artifact_path, completed_layout, gave_up, profiles_for_config
 from pipeline_config import ASSETS, ROOT, load, log, sync_directory
 
 CFG = load()
@@ -42,7 +42,10 @@ SUBJECT = CFG.get("SESSION_SUBJECT", "").strip() or "the subject matter of these
 # The bundled prompt ships with the program (ASSETS), not in the data folder.
 PROMPT_FILE = Path(CFG.get("SESSION_PROMPT_FILE", "").strip()
                    or ASSETS / "prompts" / "session-summary.md")
-LOCK_FILE = ROOT / "var" / "state" / "cycle.lock"
+# Session notes have a lock of their own. The cycle lock is held for a whole
+# transcription, which can take an hour: a Summarize pressed meanwhile must not
+# wait for that, only for another run of this script.
+LOCK_FILE = ROOT / "var" / "state" / "sessions.lock"
 LOCK_WAIT = int(os.environ.get("USB_AUDIO_TRANSCRIBER_LOCK_WAIT", "300") or 300)
 WINDOW = int(CFG.get("MAP_WINDOW_CHARS", "80000"))
 NO_BACKEND_HINT = (
@@ -67,6 +70,13 @@ def transcript_profile():
     return PROFILES[-1]
 
 
+# A summary that failed (the machine was offline, the service was busy) is tried
+# again by later cycles: 5 minutes after the failure, then 15, 45, and 135, at
+# most RETRY_LIMIT attempts in all. `sessions.py retry` remains for the rest.
+RETRY_LIMIT = 5
+RETRY_FIRST_WAIT = timedelta(minutes=5)
+
+
 def init_db(con):
     con.execute(
         """CREATE TABLE IF NOT EXISTS sessions (
@@ -74,6 +84,11 @@ def init_db(con):
                note TEXT, summarized INTEGER DEFAULT 0, created_at TEXT
            )"""
     )
+    present = {row[1] for row in con.execute("PRAGMA table_info(sessions)")}
+    for name, kind in (("summary_status", "TEXT"), ("summary_attempts", "INTEGER DEFAULT 0"),
+                       ("summary_tried_at", "TEXT")):
+        if name not in present:  # databases made before automatic retries
+            con.execute(f"ALTER TABLE sessions ADD COLUMN {name} {kind}")
     con.commit()
 
 
@@ -85,11 +100,15 @@ def locked_digests(con):
     return locked
 
 
-def load_recordings(con, digests=None):
+def load_recordings(con, digests=None, exclude=()):
     """Return recordings as dicts sorted by start time.
 
     Incomplete recordings (still queued or mid-transcription) are included with
     ``complete=False`` so a session is not closed while part of it is pending.
+    A recording set aside after repeated failures counts as complete, with the
+    status "failed", so one unreadable file does not hold its session back.
+    `exclude` skips digests before any file is read: the timer runs this every
+    minute, and recordings already in a session note need no second look.
     """
     try:
         rows = con.execute(
@@ -100,7 +119,7 @@ def load_recordings(con, digests=None):
     profile = transcript_profile()
     recordings = []
     for digest, archived in rows:
-        if digests is not None and digest not in digests:
+        if digest in exclude or (digests is not None and digest not in digests):
             continue
         audio = Path(archived)
         try:
@@ -127,6 +146,11 @@ def load_recordings(con, digests=None):
                     status=data.get("status", "complete"),
                     complete=True,
                 )
+        else:
+            failure = gave_up(audio)
+            if failure:
+                record.update(status="failed", complete=True,
+                              error=failure.get("error", ""))
         record["end"] = end
         record["start"] = end - timedelta(seconds=record["duration"])
         recordings.append(record)
@@ -139,7 +163,10 @@ def group_sessions(recordings, gap=None):
     gap = GAP if gap is None else gap
     sessions, current, current_end = [], [], None
     for record in recordings:
-        if current and record["start"] - current_end > gap:
+        # A recording still waiting to be transcribed has no known length, so its
+        # start is unknown: it stays with the group before it, which then waits.
+        # Once it is transcribed its real start decides.
+        if current and record.get("complete", True) and record["start"] - current_end > gap:
             sessions.append(current)
             current, current_end = [], None
         current.append(record)
@@ -165,7 +192,9 @@ def llm_input(members):
         header = (f"=== Recording {number}: {record['start']:%Y-%m-%d %H:%M} to "
                   f"{record['end']:%H:%M} ({note_title(record)}) ===")
         lines = [header]
-        if record["status"] == "no_speech" or not record["segments"]:
+        if record["status"] == "failed":
+            lines.append("(this recording could not be transcribed)")
+        elif record["status"] == "no_speech" or not record["segments"]:
             lines.append("(no speech detected)")
         for segment in record["segments"]:
             speaker = segment.get("speaker")
@@ -254,10 +283,13 @@ def render_note(members, summary_md, summary_status, ident):
     if summary_status == "ok":
         lines += [summary_md, ""]
     elif summary_status == "failed":
-        lines += [f"> AI summary failed ({summary_md}). Run "
-                  "`sessions.py retry` to try again once the problem is fixed.", ""]
+        lines += [f"> AI summary failed ({summary_md}). It is tried again automatically "
+                  "over the next few hours; after that, run `sessions.py retry` (or "
+                  "Summarize in the panel) once the problem is fixed.", ""]
     elif summary_status == "disabled":
         lines += ["> AI summaries are turned off (SESSION_SUMMARY=0).", ""]
+    elif summary_status == "empty":
+        lines += ["> No AI summary: no speech was transcribed in this session.", ""]
     elif summary_status == "backfill":
         lines += [f"> AI summary skipped: this session ended more than {BACKFILL_DAYS} "
                   "days before it was written (SESSION_BACKFILL_DAYS). Run "
@@ -273,7 +305,11 @@ def render_note(members, summary_md, summary_status, ident):
     lines += ["", "---", "", "## Combined transcript", ""]
     for member in members:
         lines += [f"### {member['start']:%H:%M} - {note_title(member)}", ""]
-        if member["status"] == "no_speech" or not member["segments"]:
+        if member["status"] == "failed":
+            lines += ["> This recording could not be transcribed"
+                      f" ({member.get('error') or 'see var/logs/pipeline.log'})."
+                      " The audio is kept in the archive.", ""]
+        elif member["status"] == "no_speech" or not member["segments"]:
             lines += ["> No speech was detected in this recording.", ""]
         for segment in member["segments"]:
             speaker = segment.get("speaker")
@@ -295,7 +331,7 @@ def use_backend(name):
 
 
 def build_summary(members, force=False, manual=False):
-    """Return (markdown, status): ok, failed, disabled, no_backend, or backfill.
+    """Return (markdown, status): ok, failed, disabled, no_backend, backfill, or empty.
 
     `force` ignores the backfill age limit; `manual` also ignores
     SESSION_SUMMARY=0, because a person asked for this one explicitly.
@@ -304,6 +340,8 @@ def build_summary(members, force=False, manual=False):
         return None, "no_backend"
     if not SUMMARIZE and not manual:
         return None, "disabled"
+    if not any(member["segments"] for member in members):
+        return None, "empty"  # silence or failed recordings: nothing to send to a model
     if not force and BACKFILL is not None:
         ended = max(member["end"] for member in members)
         if ended < datetime.now() - BACKFILL:
@@ -321,9 +359,17 @@ def write_session(con, members, note=None, force=False, manual=False):
     end = max(member["end"] for member in members)
     summary_md, status = build_summary(members, force, manual)
     VAULT.mkdir(parents=True, exist_ok=True)
+    # Attempts count the times a model was actually asked.
+    earlier = con.execute("SELECT summary_attempts FROM sessions WHERE id=?", (ident,)).fetchone()
+    attempts = ((earlier[0] or 0) if earlier else 0) + (1 if status in ("ok", "failed") else 0)
+    tried_at = datetime.now().isoformat(timespec="seconds")
     if status != "ok" and note is not None and note.exists():
         # A re-run that produced no summary (failed, no backend, disabled) must
         # not replace a note that may already carry one.
+        if status == "failed":
+            con.execute("UPDATE sessions SET summary_attempts=?, summary_tried_at=? WHERE id=?",
+                        (attempts, tried_at, ident))
+            con.commit()
         log(f"  no new summary ({status}); keeping the existing note unchanged: {note.name}")
         return note
     if note is None and any(member["digest"] in locked_digests(con) for member in members):
@@ -333,29 +379,30 @@ def write_session(con, members, note=None, force=False, manual=False):
     write_private_text(note, render_note(members, summary_md, status, ident))
     con.execute(
         "INSERT OR REPLACE INTO sessions "
-        "(id, started_at, ended_at, members, note, summarized, created_at) "
-        "VALUES (?,?,?,?,?,?,?)",
+        "(id, started_at, ended_at, members, note, summarized, created_at, "
+        "summary_status, summary_attempts, summary_tried_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
         (ident, start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds"),
          json.dumps([member["digest"] for member in members]), str(note),
-         1 if status == "ok" else 0, datetime.now().isoformat(timespec="seconds")),
+         1 if status == "ok" else 0, datetime.now().isoformat(timespec="seconds"),
+         status, attempts, tried_at),
     )
     con.commit()
     log(f"  session note ({len(members)} recording(s), summary: {status}) -> {note.name}")
     return note
 
 
-def auto(con):
-    """Write notes for every session whose recordings are all transcribed."""
-    locked = locked_digests(con)
-    recordings = [record for record in load_recordings(con)
-                  if record["digest"] not in locked]
+def auto(con, force=False):
+    """Write notes for every session whose recordings are all transcribed.
+    `force` summarizes however old the session is (a rebuild asked for it)."""
+    recordings = load_recordings(con, exclude=locked_digests(con))
     written = []
     for members in group_sessions(recordings):
         if not all(member["complete"] for member in members):
             log(f"  session starting {members[0]['start']:%Y-%m-%d %H:%M} is still "
                 "being transcribed; waiting")
             continue
-        note = write_session(con, members)
+        note = write_session(con, members, force=force)
         if note is not None:
             written.append(note)
     if len(written) > 3:
@@ -367,7 +414,38 @@ def auto(con):
             notify.send("Session note ready", note.stem, open_path=note, config=CFG)
     if not written:
         log("No new sessions to write.")
+    retry_due(con)
     return written
+
+
+def retry_due(con, now=None):
+    """Try again the summaries that failed, once their wait is over (see RETRY_LIMIT)."""
+    if not SUMMARIZE:
+        return []
+    now = now or datetime.now()
+    rows = con.execute(
+        "SELECT id, members, note, summary_attempts, summary_tried_at FROM sessions "
+        "WHERE summarized=0 AND summary_status='failed' AND summary_attempts < ?",
+        (RETRY_LIMIT,)).fetchall()
+    summarized = []
+    for ident, members_json, note, attempts, tried_at in rows:
+        try:
+            waited = now - datetime.fromisoformat(tried_at)
+        except (TypeError, ValueError):
+            continue
+        if waited < RETRY_FIRST_WAIT * 3 ** max(0, (attempts or 1) - 1):
+            continue
+        digests = set(json.loads(members_json))
+        members = load_recordings(con, digests)
+        if len(members) != len(digests) or not all(m["complete"] for m in members):
+            continue
+        log(f"  trying the summary of {Path(note).name} again (attempt {(attempts or 0) + 1})")
+        write_session(con, members, note=Path(note), force=True)
+        done = con.execute("SELECT summarized FROM sessions WHERE id=?", (ident,)).fetchone()
+        if done and done[0]:
+            summarized.append(Path(note))
+            notify.send("Session summary added", Path(note).stem, open_path=Path(note), config=CFG)
+    return summarized
 
 
 def require_backend():
@@ -384,8 +462,8 @@ def retry(con):
     if not require_backend():
         return None
     if not SUMMARIZE:
-        log("Session summaries are not enabled (need SESSION_SUMMARY=1 and an API key).")
-        return []
+        log("Session summaries are turned off (SESSION_SUMMARY=0). Nothing was changed.")
+        return None
     rows = con.execute(
         "SELECT id, members, note FROM sessions WHERE summarized=0"
     ).fetchall()
@@ -425,27 +503,42 @@ def summarize_selected(con, idents):
 
 
 def rebuild(con, date):
-    """Forget the sessions that started on a date and regenerate them."""
+    """Forget the sessions that started on a date and regenerate them. Returns
+    None, changing nothing, when that would throw summaries away for good."""
     rows = con.execute(
         "SELECT id, note FROM sessions WHERE started_at LIKE ?", (f"{date}%",)
     ).fetchall()
+    summarized = con.execute(
+        "SELECT COUNT(*) FROM sessions WHERE started_at LIKE ? AND summarized=1", (f"{date}%",)
+    ).fetchone()[0]
+    if summarized and not SUMMARIZE:
+        # The old notes are deleted before the new ones are written; without a
+        # backend the new ones could never get their summaries back.
+        log(f"{summarized} session(s) on {date} have an AI summary and no summary backend is "
+            "usable right now, so rebuilding would lose them. Nothing was changed.")
+        return None
     for ident, note in rows:
         Path(note).unlink(missing_ok=True)
         con.execute("DELETE FROM sessions WHERE id=?", (ident,))
     con.commit()
     log(f"Forgot {len(rows)} session(s) starting on {date}; regenerating.")
-    return auto(con)
+    # The old notes are gone, summaries included: the regenerated ones get a
+    # summary even when the day is older than SESSION_BACKFILL_DAYS.
+    return auto(con, force=bool(rows))
 
 
-def hold_cycle_lock():
-    """Take the cycle lock so a panel job or a terminal run never overlaps the
-    timer's cycle (duplicate notes, summaries paid twice). Inside run-cycle.sh
-    the lock is already held by the parent, which says so in the environment."""
-    if os.environ.get("USB_AUDIO_TRANSCRIBER_IN_CYCLE"):
-        return None
+class Busy(Exception):
+    """Another run of this script still holds the sessions lock."""
+
+
+def hold_sessions_lock(wait=None):
+    """Take the sessions lock so two runs (the timer's cycle, a panel job, a
+    terminal) never write the same note twice or pay for a summary twice.
+    Returns the open handle; raises Busy when the other run outlasts the wait."""
+    wait = LOCK_WAIT if wait is None else wait
     LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
     handle = open(LOCK_FILE, "w")
-    deadline = time.monotonic() + LOCK_WAIT
+    deadline = time.monotonic() + wait
     announced = False
     while True:
         try:
@@ -454,10 +547,9 @@ def hold_cycle_lock():
         except BlockingIOError:
             if time.monotonic() >= deadline:
                 handle.close()
-                raise SystemExit(f"a transcription cycle is still running after {LOCK_WAIT}s; "
-                                 "try again when it has finished")
+                raise Busy(f"another session-notes run is still working after {wait}s")
             if not announced:
-                log("Waiting for the running cycle to finish...")
+                log("Waiting for another session-notes run to finish...")
                 announced = True
             time.sleep(1)
 
@@ -514,8 +606,20 @@ def main(argv=None):
         return 0
     if args.command == "test-backend":
         return test_backend()
+    if args.command in ("retry", "summarize") and not require_backend():
+        return 1  # said at once, not after waiting for a lock
     STATE_DB.parent.mkdir(parents=True, exist_ok=True)
-    lock = hold_cycle_lock() if args.command != "list" else None
+    lock = None
+    if args.command != "list":
+        try:
+            lock = hold_sessions_lock()
+        except Busy as exc:
+            if os.environ.get("USB_AUDIO_TRANSCRIBER_IN_CYCLE"):
+                # Inside the timer's cycle a busy lock is not a failure: the
+                # next cycle, a minute later, writes whatever is still missing.
+                log(f"Session notes skipped this cycle: {exc}.")
+                return 0
+            raise SystemExit(f"{exc}; try again when it has finished")
     con = sqlite3.connect(STATE_DB)
     outcome = 0
     try:
@@ -525,11 +629,20 @@ def main(argv=None):
         elif args.command == "list":
             list_sessions(con)
         elif args.command == "retry":
+            began = datetime.now().isoformat(timespec="seconds")
             outcome = 0 if retry(con) is not None else 1
+            # A summary that failed is a failed run, so the panel does not say "done".
+            if con.execute("SELECT COUNT(*) FROM sessions WHERE summarized=0 AND "
+                           "summary_status='failed' AND summary_tried_at >= ?",
+                           (began,)).fetchone()[0]:
+                outcome = 1
         elif args.command == "summarize":
             outcome = 0 if summarize_selected(con, args.id) is not None else 1
+            done = {row[0] for row in con.execute("SELECT id FROM sessions WHERE summarized=1")}
+            if any(ident not in done for ident in args.id):
+                outcome = 1
         else:
-            rebuild(con, args.date)
+            outcome = 0 if rebuild(con, args.date) is not None else 1
     finally:
         con.close()
         if lock is not None:
