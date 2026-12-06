@@ -7,8 +7,8 @@ BIN="${USB_AUDIO_TRANSCRIBER_BIN:-$ROOT/bin}"
 PYTHON="${USB_AUDIO_TRANSCRIBER_PYTHON:-$ROOT/venv/bin/python}"
 LOCK_WAIT="${USB_AUDIO_TRANSCRIBER_LOCK_WAIT:-300}"
 export USB_AUDIO_TRANSCRIBER_ROOT="$ROOT"
-# The steps below run under this script's lock; sessions.py takes it itself
-# when started from the panel or a terminal.
+# Tells sessions.py it runs inside a cycle: it then skips its step quietly, and
+# leaves it to the next cycle, when a panel job is busy with the session notes.
 export USB_AUDIO_TRANSCRIBER_IN_CYCLE=1
 mkdir -p "$ROOT/var/logs" "$ROOT/var/state"
 exec 9>"$ROOT/var/state/cycle.lock"
@@ -19,11 +19,19 @@ if [ "${1:-}" = "--wait" ]; then
 else
   flock -n 9 || { echo "cycle already running, skipping"; exit 0; }
 fi
+# The timer runs this every minute, so the log grows by a few lines a minute for
+# as long as the machine is on. Past the limit the log is kept as pipeline.log.1
+# (replacing the previous one) and a new one starts.
+LOG="$ROOT/var/logs/pipeline.log"
+LOG_MAX_BYTES="${USB_AUDIO_TRANSCRIBER_LOG_MAX_BYTES:-5000000}"
+if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt "$LOG_MAX_BYTES" ]; then
+  mv -f "$LOG" "$LOG.1"
+fi
 {
   "$PYTHON" "$BIN/ingest.py"
   "$PYTHON" "$BIN/progress-popup.py" \
-    >>"$ROOT/var/logs/pipeline.log" 2>&1 9>&- &
+    >>"$LOG" 2>&1 9>&- &
   "$PYTHON" "$BIN/transcribe.py"
   "$PYTHON" "$BIN/sessions.py"
   "$PYTHON" "$BIN/search.py" --index
-} 2>&1 | tee -a "$ROOT/var/logs/pipeline.log"
+} 2>&1 | tee -a "$LOG"

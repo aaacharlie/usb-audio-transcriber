@@ -77,8 +77,24 @@ def data_root(override=None):
     """config.env, var/ (logs, state) and, for install.sh installs, the program too."""
     chosen = override or os.environ.get("USB_AUDIO_TRANSCRIBER_ROOT", "").strip()
     if chosen:
-        return Path(chosen).expanduser()
-    return data_home() / APP_NAME
+        # Absolute: the path is written into the units, which systemd would
+        # otherwise resolve against the home folder, not the current one.
+        return Path(chosen).expanduser().absolute()
+    return installed_root() or data_home() / APP_NAME
+
+
+def installed_root():
+    """The custom data root an earlier `--root DIR install` wrote into the units.
+    A later plain `install` or `update` keeps using it, so the background
+    services do not quietly switch to an empty default folder."""
+    try:
+        service = (unit_dir() / f"{APP_NAME}.service").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in service.splitlines():
+        if line.startswith('Environment="USB_AUDIO_TRANSCRIBER_ROOT=') and line.endswith('"'):
+            return Path(line[len('Environment="USB_AUDIO_TRANSCRIBER_ROOT='):-1].replace("%%", "%"))
+    return None
 
 
 def data_home():
@@ -146,10 +162,11 @@ def exec_cycle(args, root):
     execute(bash, [bash, BIN / "run-cycle.sh", *args], child_env(root))
 
 
-def run_script(name, args, root):
+def run_script(name, args, root, quiet=False):
     """Run a script to completion and return its exit code."""
+    silence = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL} if quiet else {}
     return subprocess.run([PYTHON, str(BIN / name), *args], env=child_env(root),
-                          check=False).returncode
+                          check=False, **silence).returncode
 
 
 def systemctl(*args, check=True):
@@ -251,8 +268,13 @@ def install(args, root):
     systemctl("daemon-reload")
     for unit in ENABLED_UNITS:
         systemctl("enable", "--now", unit)
+    # "enable --now" leaves a timer that is already running on its old settings.
+    systemctl("try-restart", f"{APP_NAME}.timer", check=False)
     # A panel server that was already running is still the old code.
     systemctl("try-restart", f"{APP_NAME}-panel.service", check=False)
+    # An update is the usual cure for recordings that kept failing (a dependency
+    # that no longer fitted): they are tried again now, not a day later.
+    run_script("transcribe.py", ["--forget-failures"], root, quiet=True)
 
     applications = data_home() / "applications"
     icons = data_home() / "icons" / "hicolor" / "scalable" / "apps"
@@ -323,10 +345,20 @@ def uninstall(args, root):
                     "state, and model caches are kept. The package itself is removed with "
                     f"`pipx uninstall {DIST_NAME}`.")
     parser.parse_args(args)
+    units = unit_dir()
+    try:
+        service = (units / f"{APP_NAME}.service").read_text(encoding="utf-8")
+    except OSError:
+        service = ""
+    if "/bin/run-cycle.sh" in service:
+        # The units on this machine run the copy install.sh deployed, not this command.
+        print("The background units belong to a copy installed with install.sh, so they were "
+              "left alone. Remove that installation with its own uninstall.sh; "
+              f"this command is removed with: pipx uninstall {DIST_NAME}")
+        return 0
     if shutil.which("systemctl"):
         for unit in ENABLED_UNITS:
             systemctl("disable", "--now", unit, check=False)
-    units = unit_dir()
     for unit in RENDERED_UNITS + COPIED_UNITS:
         (units / unit).unlink(missing_ok=True)
     for name in (APP_ID, APP_NAME):

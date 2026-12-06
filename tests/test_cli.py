@@ -78,6 +78,10 @@ class InstallTests(unittest.TestCase):
         cleared = mock.patch.dict(os.environ, {})
         cleared.start()
         self.addCleanup(cleared.stop)
+        # Run from a terminal, stdin is a tty and the wizard would be attempted.
+        no_terminal = mock.patch.object(sys, "stdin", io.StringIO())
+        no_terminal.start()
+        self.addCleanup(no_terminal.stop)
         for name in ("DISPLAY", "WAYLAND_DISPLAY", "USB_AUDIO_TRANSCRIBER_ROOT"):
             os.environ.pop(name, None)
 
@@ -155,7 +159,10 @@ class InstallTests(unittest.TestCase):
         machine = FakeMachine(self.tmp.name)
         self.start(machine)
         (machine.fakebin / "ffmpeg").unlink()
-        code, out, err = run_cli(["install"])
+        # Only the fake commands are visible here: a machine that runs this
+        # program has a real ffmpeg in /usr/bin, which would hide the case.
+        with mock.patch.dict(os.environ, {"PATH": str(machine.fakebin)}):
+            code, out, err = run_cli(["install"])
         self.assertEqual(code, 1)
         self.assertIn("ffmpeg is required", err)
 
@@ -164,6 +171,59 @@ class InstallTests(unittest.TestCase):
         code, out, err = run_cli(["install"])
         self.assertEqual(code, 1)
         self.assertIn("pipx install usb-audio-transcriber", err)
+
+    def test_a_custom_root_is_remembered_by_a_later_plain_install(self):
+        machine = FakeMachine(self.tmp.name)
+        self.start(machine)
+        custom = machine.root / "elsewhere" / "my data"
+        self.assertEqual(run_cli(["--root", str(custom), "install", "--no-setup"])[0], 0)
+        service = (machine.units / "usb-audio-transcriber.service").read_text(encoding="utf-8")
+        self.assertIn(f'Environment="USB_AUDIO_TRANSCRIBER_ROOT={custom}"', service)
+
+        self.assertEqual(run_cli(["install", "--no-setup"])[0], 0)  # as `update` runs it
+
+        service = (machine.units / "usb-audio-transcriber.service").read_text(encoding="utf-8")
+        self.assertIn(f'Environment="USB_AUDIO_TRANSCRIBER_ROOT={custom}"', service)
+        self.assertFalse((machine.data_root / "config.env").exists(),
+                         "no second, empty installation in the default folder")
+
+    def test_a_relative_root_is_written_into_the_units_as_an_absolute_path(self):
+        machine = FakeMachine(self.tmp.name)
+        self.start(machine)
+        here = machine.root / "cwd"
+        here.mkdir()
+        previous = os.getcwd()
+        os.chdir(here)
+        self.addCleanup(os.chdir, previous)
+        self.assertEqual(run_cli(["--root", "mydata", "install", "--no-setup"])[0], 0)
+        service = (machine.units / "usb-audio-transcriber.service").read_text(encoding="utf-8")
+        self.assertIn(f'Environment="USB_AUDIO_TRANSCRIBER_ROOT={here / "mydata"}"', service)
+
+    def test_the_timer_is_restarted_so_a_changed_unit_takes_effect(self):
+        machine = FakeMachine(self.tmp.name)
+        self.start(machine)
+        self.assertEqual(run_cli(["install", "--no-setup"])[0], 0)
+        recorded = machine.calls.read_text(encoding="utf-8").splitlines()
+        self.assertIn("--user try-restart usb-audio-transcriber.timer", recorded)
+        timer = (machine.units / "usb-audio-transcriber.timer").read_text(encoding="utf-8")
+        self.assertIn("OnStartupSec=", timer)
+        self.assertNotIn("\nPersistent=", timer)
+        self.assertNotIn("\nOnBootSec=", timer)
+
+    def test_uninstall_leaves_the_units_of_an_install_sh_copy_alone(self):
+        machine = FakeMachine(self.tmp.name)
+        self.start(machine)
+        machine.units.mkdir(parents=True)
+        service = machine.units / "usb-audio-transcriber.service"
+        service.write_text('[Service]\nExecStart="/home/me/.local/share/usb-audio-transcriber/bin/run-cycle.sh"\n',
+                           encoding="utf-8")
+
+        code, out, err = run_cli(["uninstall"])
+
+        self.assertEqual(code, 0, err)
+        self.assertTrue(service.exists())
+        self.assertFalse(machine.calls.exists(), "nothing was disabled")
+        self.assertIn("install.sh", out)
 
     def test_uninstall_removes_units_and_menu_entry_but_keeps_data(self):
         machine = FakeMachine(self.tmp.name)

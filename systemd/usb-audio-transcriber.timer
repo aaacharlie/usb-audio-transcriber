@@ -2,10 +2,12 @@
 Description=Poll removable media for audio recordings
 
 [Timer]
-OnBootSec=2min
+# Counted from the start of the user's service manager (the login), not from
+# boot: with OnBootSec and Persistent= a login more than two minutes after boot
+# left the timer "elapsed" with no next run for the whole session.
+OnStartupSec=30s
 OnUnitActiveSec=60s
 AccuracySec=15s
-Persistent=true
 
 [Install]
 WantedBy=timers.target

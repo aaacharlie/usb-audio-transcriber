@@ -10,6 +10,8 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from model_profiles import profiles_for_config
@@ -70,6 +72,10 @@ def check_config(config):
             valid = False
         if not valid:
             failures.append(f"{name} must be a positive integer")
+    if ("RECORDER_DIR" in config and not config["RECORDER_DIR"].strip()
+            and not config.get("WATCH_DIRS", "").strip()):
+        failures.append("RECORDER_DIR is empty and WATCH_DIRS names no folder: nothing would "
+                        "ever be imported (the usual recorder folder is RECORD)")
     if config.get("DIARIZATION", "0").strip() == "1" and not config.get("HF_TOKEN", "").strip():
         failures.append(
             "HF_TOKEN is required when DIARIZATION=1 (pyannote models are gated on "
@@ -205,6 +211,42 @@ def linger_warning(user=None):
     )
 
 
+def decoder_failure():
+    """Decode a moment of silence the way a transcription does, and return what
+    went wrong, or None.
+
+    The decoding libraries are installed at their newest versions, and a release
+    made after this program can break every recording at once (PyAV 19 removed
+    an option that faster-whisper 1.2.1 passes). This finds that at install time
+    instead of on the first recording.
+    """
+    try:
+        from faster_whisper.audio import decode_audio
+    except ModuleNotFoundError as exc:
+        if exc.name == "faster_whisper":
+            return None  # already reported by the package check
+        return f"Python package: faster_whisper cannot be loaded: {exc}"
+    except Exception as exc:
+        return f"Python package: faster_whisper cannot be loaded: {type(exc).__name__}: {exc}"
+    with tempfile.TemporaryDirectory(prefix="doctor-") as directory:
+        sample = Path(directory) / "silence.wav"
+        with wave.open(str(sample), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(16000)
+            handle.writeframes(b"\0\0" * 1600)
+        try:
+            decode_audio(str(sample))
+        except Exception as exc:
+            hint = ""
+            if "metadata_errors" in str(exc):
+                hint = (' The "av" package is too new for this faster-whisper. Fix it with: '
+                        f'"{sys.executable}" -m pip install "av<19"')
+            return (f"audio decoding: a test recording could not be decoded "
+                    f"({type(exc).__name__}: {exc}); no recording can be transcribed.{hint}")
+    return None
+
+
 def systemd_state(unit, operation):
     result = subprocess.run(
         ["systemctl", "--user", operation, unit],
@@ -230,6 +272,10 @@ def main(argv=None):
         config = load(args.config)
     except OSError as exc:
         failures.append(f"configuration: cannot read {args.config}: {exc}")
+        config = {}
+    except UnicodeDecodeError as exc:
+        failures.append(f"configuration: {args.config} is not valid UTF-8 text "
+                        f"(byte {exc.start}); save it as UTF-8")
         config = {}
     else:
         config_failures = check_config(config)
@@ -261,6 +307,15 @@ def main(argv=None):
             print(f"OK  Python package: {package}")
         else:
             failures.append(f"Python package: {package} not importable")
+    task = config.get("WHISPER_TASK", "transcribe").strip() or "transcribe"
+    if task == "translate" and config.get("WHISPER_MODEL_PROFILE", "").strip() in ("fast", "both"):
+        warnings.append("WHISPER_TASK=translate with the fast profile: distil-large-v3 was trained "
+                        "on English only and does not translate; use WHISPER_MODEL_PROFILE=\"accurate\"")
+    decoding = decoder_failure()
+    if decoding:
+        failures.append(decoding)
+    elif importlib.util.find_spec("faster_whisper") is not None:
+        print("OK  audio decoding")
     fts = fts5_warning()
     if fts:
         warnings.append(fts)

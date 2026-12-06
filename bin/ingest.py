@@ -2,14 +2,16 @@
 """Import audio from removable media and watched folders, then enqueue it."""
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from model_profiles import set_aside
 from pipeline_config import load, log, sync_directory, write_progress
 
 CFG = load()
@@ -61,14 +63,79 @@ def sha256(path, chunk=1 << 20):
     return digest.hexdigest()
 
 
-def stable(path, settle=3.0):
-    """Do not copy a recorder file still being written."""
+SETTLE_SECONDS = 3.0
+
+
+def fingerprint(path):
+    """(size, mtime in ns) of a source file, or None when it cannot be read."""
     try:
-        first = path.stat().st_size
-        time.sleep(settle)
-        return first == path.stat().st_size and first > 4096
+        status = path.stat()
     except OSError:
+        return None
+    return status.st_size, status.st_mtime_ns
+
+
+def settled(paths, settle=None):
+    """The paths whose size did not change over one shared wait: a recorder file
+    still being written is left for a later cycle. One wait for all of them, not
+    one per file."""
+    before = {path: fingerprint(path) for path in paths}
+    if before:
+        time.sleep(SETTLE_SECONDS if settle is None else settle)
+    steady = set()
+    for path, first in before.items():
+        if first is not None and first[0] > 4096:
+            again = fingerprint(path)
+            if again is not None and again[0] == first[0]:
+                steady.add(path)
+    return steady
+
+
+def init_source_cache(con):
+    """What each source file looked like when it was last hashed. A file left on
+    the recorder or in a watched folder is recognised by path, size and
+    modification time, so it is not read in full again on every cycle."""
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS source_cache (
+               path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER,
+               sha256 TEXT, checked_at TEXT
+           )"""
+    )
+    # Entries for files that have not been seen for half a year are dropped.
+    con.execute("DELETE FROM source_cache WHERE checked_at < ?",
+                ((datetime.now() - timedelta(days=180)).isoformat(timespec="seconds"),))
+    con.commit()
+
+
+def already_done(con, src, purging):
+    """Whether this exact file was imported and dealt with before, judged without
+    reading it. Never used for a file that would be purged: deleting from the
+    recorder always follows a fresh checksum of both copies."""
+    if purging:
         return False
+    mark = fingerprint(src)
+    if mark is None:
+        return False
+    row = con.execute(
+        "SELECT seen.transcribed, seen.archived_to FROM source_cache "
+        "JOIN seen ON seen.sha256 = source_cache.sha256 "
+        "WHERE source_cache.path=? AND source_cache.size=? AND source_cache.mtime_ns=?",
+        (str(src), mark[0], mark[1])).fetchone()
+    if not row:
+        return False
+    # Transcribed, or set aside after repeated failures (still queued for its
+    # daily retry): either way there is nothing for this cycle to do with it.
+    return bool(row[0]) or bool(row[1] and set_aside(Path(row[1])))
+
+
+def remember_source(con, src, mark, digest):
+    """Record a hashed source file, if it did not change while it was read."""
+    if mark is None or fingerprint(src) != mark:
+        return
+    con.execute("INSERT OR REPLACE INTO source_cache VALUES (?,?,?,?,?)",
+                (str(src), mark[0], mark[1], digest,
+                 datetime.now().isoformat(timespec="seconds")))
+    con.commit()
 
 
 def sync_file_and_parent(path):
@@ -112,6 +179,16 @@ def find_candidates():
     return found
 
 
+def drive_of(src):
+    """The mount point a discovered recording sits under, for messages."""
+    for root in MOUNT_ROOTS:
+        try:
+            return root / src.relative_to(root).parts[0]
+        except (ValueError, IndexError):
+            continue
+    return src.parent
+
+
 def removable_device(path, sysfs="/sys", device=None):
     """Whether `path` sits on a removable block device (a USB recorder): True, False,
     or None when sysfs cannot say. Only recordings on removable drives are purged."""
@@ -125,7 +202,14 @@ def removable_device(path, sysfs="/sys", device=None):
         flag = candidate / "removable"
         if flag.is_file():
             try:
-                return flag.read_text(encoding="utf-8").strip() == "1"
+                if flag.read_text(encoding="utf-8").strip() == "1":
+                    return True
+                # The kernel never sets the flag for a card slot (mmcblk): there
+                # the card's type tells an SD card from the soldered-in eMMC.
+                if candidate.name.startswith("mmcblk"):
+                    kind = (candidate / "device" / "type").read_text(encoding="utf-8").strip()
+                    return kind == "SD"
+                return False
             except OSError:
                 return None
     return None
@@ -209,6 +293,9 @@ def archive_path_for(src):
 
 
 PARTIAL_SUFFIX = ".partial"
+# Only names this script gives its own copies ("20261206-090000_name.wav.partial")
+# are swept, never some other file that happens to end in .partial.
+PARTIAL_NAME = re.compile(r"^\d{8}-\d{6}_.*" + re.escape(PARTIAL_SUFFIX) + "$", re.S)
 
 
 def archive_from_source(src, digest):
@@ -244,7 +331,7 @@ def sweep_partials():
     removed = 0
     try:
         for leftover in ARCHIVE.rglob(f"*{PARTIAL_SUFFIX}"):
-            if leftover.is_file():
+            if PARTIAL_NAME.match(leftover.name) and leftover.is_file():
                 leftover.unlink(missing_ok=True)
                 removed += 1
     except OSError:
@@ -295,20 +382,29 @@ def main():
                 if removable_device(src) is True:
                     purgeable.add(src)
                 else:
-                    drive = src.parents[-2] if len(src.parents) > 1 else src.parent
+                    drive = drive_of(src)
                     if drive not in kept_drives:
                         kept_drives.add(drive)
                         log(f"  {drive}: not a removable drive, its recordings are imported but never purged")
         imported = 0
-        for src in candidates + watched:
-            if not stable(src):
+        init_source_cache(con)
+        fresh = [src for src in candidates + watched
+                 if not already_done(con, src, PURGE and src in purgeable)]
+        known = len(candidates) + len(watched) - len(fresh)
+        if known:
+            log(f"  {known} already imported and transcribed (unchanged since last checked).")
+        steady = settled(fresh)
+        for src in fresh:
+            if src not in steady:
                 log(f"  wait {src.name} (still changing)")
                 continue
+            mark = fingerprint(src)
             try:
                 digest = sha256(src)
             except OSError as exc:
                 log(f"  SKIP {src.name}: {exc}")
                 continue
+            remember_source(con, src, mark, digest)
             seen = con.execute(
                 "SELECT archived_to, transcribed FROM seen WHERE sha256=?", (digest,)
             ).fetchone()
@@ -390,9 +486,12 @@ def main():
                 except OSError as exc:
                     log(f"       purge failed: {exc}")
 
+        # A recording set aside after repeated failures is not work for this
+        # cycle: counting it would open the progress window every minute.
         queued = sum(1 for path in QUEUE.iterdir()
                      if (path.is_file() or path.is_symlink())
-                     and path.suffix.lstrip(".").lower() in EXTS)
+                     and path.suffix.lstrip(".").lower() in EXTS
+                     and not set_aside(path.resolve()))
         log(f"Imported {imported} new file(s).")
         write_progress(active=bool(queued), phase="Queued for transcription",
                        detected_files=len(candidates) + len(watched),

@@ -59,7 +59,7 @@ class B01BundledFilesTests(unittest.TestCase):
         self.assertEqual(sessions.PROMPT_FILE, ROOT / "prompts" / "session-summary.md")
         self.assertTrue(sessions.PROMPT_FILE.is_file())
         self.assertEqual(panel.PAGE, ROOT / "panel" / "index.html")
-        self.assertEqual(sessions.LOCK_FILE, data_root / "var" / "state" / "cycle.lock")
+        self.assertEqual(sessions.LOCK_FILE, data_root / "var" / "state" / "sessions.lock")
 
 
 class B02ConfigQuotingTests(unittest.TestCase):
@@ -152,7 +152,8 @@ class B04KeepSummaryTests(unittest.TestCase):
             note.write_text("# Session\n\n## Summary\n\nA paid summary.\n", encoding="utf-8")
             con = sqlite3.connect(":memory:")
             sessions.init_db(con)
-            con.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?,?)",
+            con.execute("INSERT INTO sessions (id, started_at, ended_at, members, note, summarized, "
+                        "created_at) VALUES (?,?,?,?,?,?,?)",
                         ("abc", "2026-09-05T09:00:00", "2026-09-05T10:00:00", json.dumps(["d1"]),
                          str(note), 1, "2026-09-05T10:01:00"))
             members = [{"digest": "d1", "audio": root / "a.wav", "note": None, "segments": [],
@@ -166,7 +167,7 @@ class B04KeepSummaryTests(unittest.TestCase):
             self.assertIn("A paid summary.", note.read_text(encoding="utf-8"))
             self.assertEqual(con.execute("SELECT summarized FROM sessions").fetchone()[0], 1)
             with mock.patch.object(sessions, "BACKEND", None), \
-                    mock.patch.object(sessions, "hold_cycle_lock", return_value=None), \
+                    mock.patch.object(sessions, "LOCK_FILE", root / "state" / "sessions.lock"), \
                     mock.patch.object(sessions, "STATE_DB", root / "state" / "seen.sqlite"):
                 (root / "state").mkdir(exist_ok=True)
                 self.assertEqual(sessions.main(["summarize", "--id", "abc"]), 1)
@@ -183,7 +184,7 @@ class B05PurgeScopeTests(unittest.TestCase):
             ingest = load_script("ingest", base_config(root, PURGE_DEVICE="1"))
             ingest.MOUNT_ROOTS = [root / "media"]
             self.assertEqual(ingest.find_candidates(), [source], "the symlink is not a drive")
-            with mock.patch.object(ingest, "stable", return_value=True), \
+            with mock.patch.object(ingest, "SETTLE_SECONDS", 0), \
                     mock.patch.object(ingest, "removable_device", return_value=False), \
                     mock.patch("builtins.print") as printed:
                 self.assertEqual(ingest.main(), 0)
@@ -207,6 +208,60 @@ class B05PurgeScopeTests(unittest.TestCase):
             self.assertIsNone(ingest.removable_device(None, sysfs=sys_root, device=os.makedev(8, 33)),
                               "an unknown device is not purged")
 
+    def test_an_sd_card_in_a_built_in_slot_counts_as_removable_and_emmc_does_not(self):
+        # The kernel leaves "removable" at 0 for every mmcblk device.
+        ingest = load_script("ingest", base_config(Path("/tmp")))
+        with tempfile.TemporaryDirectory() as directory:
+            sys_root = Path(directory)
+            disk = sys_root / "devices" / "mmcblk0"
+            (disk / "mmcblk0p1").mkdir(parents=True)
+            (disk / "device").mkdir()
+            (disk / "removable").write_text("0\n", encoding="utf-8")
+            (sys_root / "dev" / "block").mkdir(parents=True)
+            (sys_root / "dev" / "block" / "179:1").symlink_to(disk / "mmcblk0p1")
+            device = os.makedev(179, 1)
+            (disk / "device" / "type").write_text("SD\n", encoding="utf-8")
+            self.assertIs(ingest.removable_device(None, sysfs=sys_root, device=device), True)
+            (disk / "device" / "type").write_text("MMC\n", encoding="utf-8")
+            self.assertIs(ingest.removable_device(None, sysfs=sys_root, device=device), False)
+            (disk / "device" / "type").unlink()
+            self.assertIsNone(ingest.removable_device(None, sysfs=sys_root, device=device))
+
+    def test_a_drive_the_system_cannot_classify_is_not_purged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "media" / "DRIVE" / "RECORD" / "rec.wav"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"recording" * 1024)
+            ingest = load_script("ingest", base_config(root, PURGE_DEVICE="1"))
+            ingest.MOUNT_ROOTS = [root / "media"]
+            with mock.patch.object(ingest, "SETTLE_SECONDS", 0), \
+                    mock.patch.object(ingest, "removable_device", return_value=None), \
+                    mock.patch("builtins.print"):
+                self.assertEqual(ingest.main(), 0)
+                self.assertEqual(ingest.main(), 0)
+            self.assertTrue(source.exists(), "unknown is not removable")
+
+    def test_a_copy_whose_checksum_differs_is_discarded_and_the_source_kept(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "media" / "REC" / "RECORD" / "rec.wav"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"recording" * 1024)
+            ingest = load_script("ingest", base_config(root, PURGE_DEVICE="1"))
+            ingest.MOUNT_ROOTS = [root / "media"]
+
+            def corrupting_copy(src, dst, **kwargs):
+                Path(dst).write_bytes(b"something else" * 1024)
+
+            with mock.patch.object(ingest, "SETTLE_SECONDS", 0), \
+                    mock.patch.object(ingest, "removable_device", return_value=True), \
+                    mock.patch.object(ingest.shutil, "copy2", side_effect=corrupting_copy), \
+                    mock.patch("builtins.print"):
+                self.assertEqual(ingest.main(), 0)
+            self.assertTrue(source.exists(), "never purged without a verified copy")
+            self.assertEqual([p for p in (root / "archive").rglob("*") if p.is_file()], [])
+
 
 class B06PartialCopyTests(unittest.TestCase):
     def test_a_copy_that_dies_halfway_leaves_nothing_and_the_next_cycle_succeeds(self):
@@ -216,23 +271,26 @@ class B06PartialCopyTests(unittest.TestCase):
             source.parent.mkdir(parents=True)
             source.write_bytes(b"recording" * 4096)
             ingest = load_script("ingest", base_config(root))
-            leftover = root / "archive" / "old.wav.partial"
+            leftover = root / "archive" / "20260901-101500_old.wav.partial"
             leftover.parent.mkdir()
             leftover.write_bytes(b"junk")
+            someone_elses = root / "archive" / "thesis-draft.partial"
+            someone_elses.write_bytes(b"not ours")
 
             def die_halfway(src, dst, **kwargs):
                 Path(dst).write_bytes(b"recording" * 100)
                 raise OSError(5, "Input/output error")
 
             with mock.patch.object(ingest, "find_candidates", return_value=[source]), \
-                    mock.patch.object(ingest, "stable", return_value=True), \
+                    mock.patch.object(ingest, "SETTLE_SECONDS", 0), \
                     mock.patch.object(ingest.shutil, "copy2", side_effect=die_halfway):
                 self.assertEqual(ingest.main(), 0)
             self.assertFalse(leftover.exists(), "an old partial copy is swept")
-            self.assertEqual(list((root / "archive").rglob("*")), [] if not (root / "archive").exists() else
-                             [p for p in (root / "archive").rglob("*") if p.is_dir()], "no file left behind")
+            self.assertTrue(someone_elses.exists(), "only this program's own partial copies are swept")
+            self.assertEqual([p for p in (root / "archive").rglob("*") if p.is_file()], [someone_elses],
+                             "no file of ours left behind")
             with mock.patch.object(ingest, "find_candidates", return_value=[source]), \
-                    mock.patch.object(ingest, "stable", return_value=True):
+                    mock.patch.object(ingest, "SETTLE_SECONDS", 0):
                 self.assertEqual(ingest.main(), 0)
             archived = [p for p in (root / "archive").rglob("*.wav")]
             self.assertEqual(len(archived), 1)
@@ -253,7 +311,7 @@ class B07UndecodableNameTests(unittest.TestCase):
                 handle.write(b"recording" * 1024)
             ingest = load_script("ingest", base_config(root, WATCH_DIRS=str(watched)))
             ingest.MOUNT_ROOTS = []
-            with mock.patch.object(ingest, "stable", return_value=True), \
+            with mock.patch.object(ingest, "SETTLE_SECONDS", 0), \
                     mock.patch("builtins.print") as printed:
                 self.assertEqual(ingest.main(), 0)
             archived = list((root / "archive").rglob("*.wav"))
@@ -263,25 +321,88 @@ class B07UndecodableNameTests(unittest.TestCase):
 
 
 class B08SessionsLockTests(unittest.TestCase):
-    def test_a_manual_run_waits_for_the_cycle_and_gives_up_politely(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            sessions = load_script("sessions", base_config(root))
-            lock_file = root / "cycle.lock"
-            with mock.patch.object(sessions, "LOCK_FILE", lock_file), \
-                    mock.patch.object(sessions, "LOCK_WAIT", 1), \
-                    mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("USB_AUDIO_TRANSCRIBER_IN_CYCLE", None)
-                with open(lock_file, "w") as holder:
-                    fcntl.flock(holder, fcntl.LOCK_EX)
-                    with self.assertRaises(SystemExit) as stop:
-                        sessions.hold_cycle_lock()
-                    self.assertIn("still running", str(stop.exception))
-                handle = sessions.hold_cycle_lock()
-                self.assertIsNotNone(handle, "free lock: taken")
-                handle.close()
-                with mock.patch.dict(os.environ, {"USB_AUDIO_TRANSCRIBER_IN_CYCLE": "1"}):
-                    self.assertIsNone(sessions.hold_cycle_lock(), "inside run-cycle.sh the parent holds it")
+    """Two runs of sessions.py never overlap. The lock is the script's own: the
+    cycle lock is held for a whole transcription, and a panel job must not wait
+    for that (the first fix took the cycle lock and did exactly that)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "state").mkdir()
+        self.sessions = load_script("sessions", base_config(self.root, SESSION_GAP_MIN="20"))
+        self.lock_file = self.root / "sessions.lock"
+        for patch in (mock.patch.object(self.sessions, "LOCK_FILE", self.lock_file),
+                      mock.patch.object(self.sessions, "LOCK_WAIT", 1),
+                      mock.patch.object(self.sessions, "STATE_DB", self.root / "state" / "seen.sqlite"),
+                      mock.patch.dict(os.environ, {})):
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop("USB_AUDIO_TRANSCRIBER_IN_CYCLE", None)
+
+    def test_a_second_run_waits_and_then_gives_up_politely(self):
+        with open(self.lock_file, "w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            with self.assertRaises(self.sessions.Busy):
+                self.sessions.hold_sessions_lock()
+            with self.assertRaises(SystemExit) as stop:
+                self.sessions.main(["rebuild", "--date", "2026-09-05"])
+            self.assertIn("try again", str(stop.exception))
+        handle = self.sessions.hold_sessions_lock()
+        self.assertFalse(handle.closed, "free lock: taken, and the handle stays open")
+        handle.close()
+
+    def test_the_lock_is_held_while_a_command_runs_and_released_after(self):
+        during = []
+
+        def probe(con):
+            with open(self.lock_file, "w") as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    during.append("free")
+                except BlockingIOError:
+                    during.append("held")
+            return []
+
+        with mock.patch.object(self.sessions, "auto", probe):
+            self.assertEqual(self.sessions.main([]), 0)
+        self.assertEqual(during, ["held"])
+        with open(self.lock_file, "w") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released: does not raise
+
+    def test_inside_a_cycle_a_busy_lock_skips_the_step_without_failing_the_cycle(self):
+        os.environ["USB_AUDIO_TRANSCRIBER_IN_CYCLE"] = "1"
+        with open(self.lock_file, "w") as holder, \
+                mock.patch.object(self.sessions, "auto") as auto:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            self.assertEqual(self.sessions.main([]), 0)
+        auto.assert_not_called()
+
+    def test_a_running_cycle_does_not_block_a_manual_run(self):
+        cycle_lock = self.root / "cycle.lock"
+        with open(cycle_lock, "w") as cycle, mock.patch.object(self.sessions, "auto", return_value=[]) as auto:
+            fcntl.flock(cycle, fcntl.LOCK_EX)  # a transcription in progress
+            self.assertEqual(self.sessions.main([]), 0)
+        auto.assert_called_once()
+
+    def test_a_missing_backend_is_said_at_once_not_after_the_wait(self):
+        with open(self.lock_file, "w") as holder, mock.patch.object(self.sessions, "BACKEND", None), \
+                mock.patch.object(self.sessions.time, "sleep") as sleep:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            self.assertEqual(self.sessions.main(["retry"]), 1)
+        sleep.assert_not_called()
+
+    def test_a_note_written_by_another_run_meanwhile_is_not_written_twice(self):
+        con = sqlite3.connect(":memory:")
+        self.sessions.init_db(con)
+        con.execute("INSERT INTO sessions (id, members, note) VALUES ('other', ?, '/n.md')",
+                    (json.dumps(["d1"]),))
+        members = [{"digest": "d1", "audio": self.root / "a.wav", "note": None, "segments": [],
+                    "duration": 60.0, "status": "complete", "complete": True,
+                    "start": self.sessions.datetime(2026, 9, 5, 9, 0),
+                    "end": self.sessions.datetime(2026, 9, 5, 9, 1)}]
+        self.assertIsNone(self.sessions.write_session(con, members))
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 1)
 
     def test_run_cycle_tells_its_steps_the_lock_is_held(self):
         with tempfile.TemporaryDirectory() as directory:

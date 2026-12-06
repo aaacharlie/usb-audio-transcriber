@@ -3,17 +3,27 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    # Mondays. The package is installed with its dependencies at their newest
+    # versions, so a release that breaks the program is found here even when
+    # nobody pushes. (GitHub pauses schedules after 60 days without activity.)
+    - cron: '23 5 * * 1'
 
 jobs:
-  checks:
+  test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.12 is Ubuntu 24.04's Python, 3.14 is Ubuntu 26.04's.
+        python-version: ['3.12', '3.14']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0  # tags give the package its version
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python-version }}
       - name: Compile Python
         run: python -m py_compile bin/*.py usb_audio_transcriber/*.py
       - name: Check shell syntax
@@ -27,8 +37,25 @@ jobs:
           python -m build
       - name: Install the wheel with pipx and run the command
         run: |
-          pipx install dist/*.whl
+          pipx install --python "$(which python)" dist/*.whl
           usb-audio-transcriber --version
           usb-audio-transcriber paths
           usb-audio-transcriber doctor --help
           usb-audio-transcriber install --help
+      - name: Decode audio with the installed dependencies
+        run: |
+          "$(pipx environment --value PIPX_LOCAL_VENVS)/usb-audio-transcriber/bin/python" .github/decode-check.py
+
+  # The repository's merge rule requires a check named exactly "checks". The
+  # test job runs once per Python version and reports as "test (3.12)" and
+  # "test (3.14)", so this job gives the rule its one name: green only when
+  # every version passed.
+  checks:
+    runs-on: ubuntu-latest
+    needs: test
+    if: always()
+    steps:
+      - name: Every Python version passed
+        run: |
+          echo "test job result: ${{ needs.test.result }}"
+          test "${{ needs.test.result }}" = "success"

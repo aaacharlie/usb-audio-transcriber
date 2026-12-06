@@ -1,2 +1,4 @@
 faster-whisper==1.2.1
 requests==2.34.2
+# faster-whisper 1.2.1 passes av.open() an option that PyAV 19 removed.
+av>=11,<19

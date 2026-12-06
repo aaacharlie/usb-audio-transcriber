@@ -111,6 +111,11 @@ cp "$SOURCE_ROOT/systemd/$APP_NAME.timer" "$UNIT_DIR/$APP_NAME.timer"
 cp "$SOURCE_ROOT/systemd/$APP_NAME-plug.path" "$UNIT_DIR/$APP_NAME-plug.path"
 systemctl --user daemon-reload
 systemctl --user enable --now "$APP_NAME.timer"
+# "enable --now" leaves a timer that is already running on its old settings.
+systemctl --user try-restart "$APP_NAME.timer" || true
+# An update is the usual cure for recordings that kept failing (a dependency
+# that no longer fitted): they are tried again now, not a day later.
+"$INSTALL_ROOT/venv/bin/python" "$INSTALL_ROOT/bin/transcribe.py" --forget-failures >/dev/null 2>&1 || true
 systemctl --user enable --now "$APP_NAME-plug.path"
 systemctl --user enable --now "$APP_NAME-panel.service"
 # A panel server that was already running is still the old code.

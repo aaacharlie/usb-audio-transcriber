@@ -36,7 +36,7 @@ expansion and requires the four settings to name distinct locations.
 | --- | --- | --- |
 | `AUDIO_EXTS` | `mp3,wav,m4a` | Comma-separated extensions, without leading dots |
 | `RECORDER_DIR` | `RECORD` | Directory name that must directly contain a candidate recording |
-| `PURGE_DEVICE` | `0` | Set to `1` to remove a source from the recorder after verified import. Only drives the kernel reports as removable (a USB recorder or stick) are purged; a fixed disk, a network share, or a symlink mounted under the same folders is imported but never purged |
+| `PURGE_DEVICE` | `0` | Set to `1` to remove a source from the recorder after verified import. Only removable drives are purged (a USB recorder or stick, or an SD card in the computer's card slot); a fixed disk, a network share, or a symlink mounted under the same folders is imported but never purged |
 | `WATCH_DIRS` | empty | Colon-separated extra folders scanned recursively for audio; sources found here are never deleted |
 
 Keep `PURGE_DEVICE=0` unless device cleanup is intentional. A matching file is still deduplicated by content rather than name.

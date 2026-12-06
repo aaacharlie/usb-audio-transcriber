@@ -23,6 +23,9 @@ The application log is:
 ~/.local/share/usb-audio-transcriber/var/logs/pipeline.log
 ```
 
+Once it passes about 5 MB it is kept as `pipeline.log.1` (replacing the previous
+one) and a new log starts, so it never grows without limit.
+
 ## No recordings are detected
 
 - Confirm the device is mounted under `/media/$USER`, `/run/media/$USER`, or `/mnt`.
@@ -74,6 +77,44 @@ A log message saying `cycle already running, skipping` means another cycle holds
 - Click-to-open needs a `notify-send` that supports `--action` (libnotify 0.8 or newer) and `xdg-open`. Older versions still show the notification without the action.
 - A failed run also sends a "Transcription failed" notification; the log has the details.
 
+## Every recording fails with "unexpected keyword argument 'metadata_errors'"
+
+The audio decoding library (`av`, also called PyAV) is newer than the installed
+`faster-whisper` supports: version 19 removed an option that faster-whisper
+1.2.1 passes, so no file can be decoded. Installations made between late
+September 2026 and release 1.2.0 are affected. The doctor reports it as
+`FAIL audio decoding`. Updating fixes it (the one-line installer again, or
+`usb-audio-transcriber update` for a pipx install), or by hand:
+
+```bash
+~/.local/share/usb-audio-transcriber/venv/bin/python -m pip install "av<19"
+# pipx install: pipx inject usb-audio-transcriber "av<19"
+```
+
+Recordings that failed meanwhile are tried again within a day, or right away
+with **Retry failed recordings** on the panel's Tools page.
+
+## A recording could not be transcribed
+
+One unreadable recording (cut off when the battery died, a codec the decoder
+rejects) no longer stops the others. It is attempted on three cycles; then it is
+set aside, one notification is sent, the panel lists it as **failed**, and its
+session note says which recording is missing. The reason is in the log and in
+`<recording>.failed.json` next to the archived audio. A set-aside recording is
+tried again once a day, and right after an update or reinstall, so a problem
+that an update fixes heals by itself. Only a failure to decode or transcribe
+counts: a notes folder that is unreachable fails the whole cycle instead and
+sets nothing aside. To try now, use **Retry failed recordings** on the panel's Tools page, or:
+
+```bash
+~/.local/share/usb-audio-transcriber/venv/bin/python \
+  ~/.local/share/usb-audio-transcriber/bin/transcribe.py --forget-failures
+```
+
+If the file really is damaged, try repairing it with
+`ffmpeg -i broken.wav -c copy repaired.wav` and drop the result into a watched
+folder (`WATCH_DIRS`).
+
 ## Model download or load fails
 
 ```bash
@@ -111,7 +152,7 @@ The desktop matches a running window to its menu entry by name, and versions bef
 - Session notes are written at the end of a cycle, after transcription. `sessions.py list` shows what exists.
 - A session whose recordings are still queued waits for the next cycle; the log says `still being transcribed; waiting`.
 - Recordings farther apart than `SESSION_GAP_MIN` become separate sessions on purpose. A recording that arrives after its session was written starts a new session; `sessions.py rebuild --date YYYY-MM-DD` regroups the whole day.
-- A note without a summary means no key, `SESSION_SUMMARY=0`, or a failed request (the note says which). After fixing the cause, run `sessions.py retry`.
+- A note without a summary means no key, `SESSION_SUMMARY=0`, or a failed request (the note says which). A failed request (the machine was offline, the service was busy) is tried again automatically: 5 minutes later, then after 15, 45, and 135 more, five attempts in all, and a notification arrives when the summary is added. The summary replaces the line that reported the failure and leaves the rest of the note, including anything you typed, as it is. After that, or to try sooner, run `sessions.py retry` or press Summarize in the panel.
 
 ## Speaker labels are missing
 

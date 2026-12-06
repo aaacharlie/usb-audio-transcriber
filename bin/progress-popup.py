@@ -13,6 +13,16 @@ from pipeline_config import has_display, load, read_progress
 POLL_SECONDS = 1
 STARTUP_TIMEOUT = 8
 STALE_TIMEOUT = 20 * 60
+# Phases that legitimately say nothing for a long time: the first model
+# download, and speaker labelling of a long recording on a processor.
+QUIET_PHASES = ("Loading", "Labelling")
+QUIET_TIMEOUT = 3 * 60 * 60
+
+
+def stale_after(state):
+    """Seconds without a progress update after which the window gives up."""
+    phase = str(state.get("phase") or "")
+    return QUIET_TIMEOUT if phase.startswith(QUIET_PHASES) else STALE_TIMEOUT
 
 
 def format_eta(seconds):
@@ -96,7 +106,7 @@ def main():
             if not state.get("active"):
                 time.sleep(4)
                 break
-            if time.monotonic() - last_update > STALE_TIMEOUT:
+            if time.monotonic() - last_update > stale_after(state):
                 break
             time.sleep(POLL_SECONDS)
     except (BrokenPipeError, OSError):

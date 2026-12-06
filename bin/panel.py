@@ -34,9 +34,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import doctor as doctor_module
 import setup as setup_module
 from llm import backend_choice, backend_from_config
-from model_profiles import artifact_path, completed_layout, cache_path_for, \
+from model_profiles import artifact_path, completed_layout, cache_path_for, gave_up, set_aside, \
     directory_size, hub_cache_root, profiles_for, profiles_for_config
-from pipeline_config import ASSETS, ROOT, load, log, read_progress, unquote, version
+from pipeline_config import ASSETS, ROOT, has_line_break, lines_of, load, log, \
+    read_progress, unquote, version
 
 CFG_PATH = ROOT / "config.env"
 BIN = Path(__file__).resolve().parent
@@ -204,7 +205,7 @@ def raw_config(path=None):
     path = CFG_PATH if path is None else Path(path)
     values = {}
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = lines_of(path.read_text(encoding="utf-8"))
     except OSError:
         return values
     for line in lines:
@@ -233,10 +234,14 @@ def save_config(updates):
         if key not in KNOWN_KEYS:
             continue
         value = ("" if value is None else str(value)).strip()
-        if "\n" in value or "\r" in value:
+        if has_line_break(value):
             return [f"{key} must not contain a line break"]
-        if key in SECRET_KEYS and value == SECRET_PLACEHOLDER:
-            continue
+        if key in SECRET_KEYS and SECRET_PLACEHOLDER in value:
+            # The field shows the placeholder for a saved key; a new key pasted
+            # beside it arrives with the placeholder still attached.
+            value = value.replace(SECRET_PLACEHOLDER, "").strip()
+            if not value:
+                continue
         current = raw.get(key, DEFAULTS[key])
         if key in SECRET_KEYS and key not in raw and value == "":
             continue
@@ -338,8 +343,10 @@ def status():
     config = load()
     progress = read_progress()
     queue = Path(config["QUEUE_DIR"])
-    exts = {"." + e.strip().lower() for e in config.get("AUDIO_EXTS", "").split(",") if e.strip()}
-    queued = sum(1 for p in queue.iterdir() if p.suffix.lower() in exts) if queue.is_dir() else 0
+    exts = {"." + e.strip().lstrip(".").lower()
+            for e in config.get("AUDIO_EXTS", "").split(",") if e.strip()}
+    queued = sum(1 for p in queue.iterdir()
+                 if p.suffix.lower() in exts and not set_aside(p.resolve())) if queue.is_dir() else 0
     detected = RECORDER.peek()
     con = open_db()
     counts = {"recordings": 0, "sessions": 0, "summarized": 0}
@@ -458,8 +465,11 @@ def recordings(limit=40):
                                   .read_text(encoding="utf-8")).get("note")
             except (OSError, json.JSONDecodeError):
                 note = None
+        # Set aside after repeated failures: shown as failed, not as forever waiting.
+        failure = None if complete else gave_up(audio)
         items.append({"name": row["orig_name"], "audio": str(audio), "imported_at": row["imported_at"],
                       "complete": complete, "note": note,
+                      "failed": (failure.get("error") or "failed") if failure else None,
                       "note_name": Path(note).stem if note else None})
     return items
 
@@ -473,12 +483,63 @@ def allowed_path(candidate):
         return None
     roots = [Path(config["VAULT_DIR"]).resolve(), Path(config["ARCHIVE_DIR"]).resolve()]
     if not any(root == target or root in target.parents for root in roots):
-        return None
+        # After the notes folder is changed, earlier notes still sit in the old
+        # one: those the pipeline recorded itself remain readable.
+        return target if target.is_file() and known_note(target, config) else None
     if target.is_dir():
         return target
     if target.suffix.lower() not in ALLOWED_NOTE_SUFFIXES or not target.is_file():
         return None
     return target
+
+
+def known_note(target, config=None):
+    """Whether the pipeline wrote this note: a session note in the state database,
+    or the note a recording's completion marker names."""
+    if target.suffix.lower() != ".md":
+        return False
+    config = load() if config is None else config
+    con = open_db()
+    if con is None:
+        return False
+    try:
+        notes = [row[0] for row in con.execute("SELECT note FROM sessions WHERE note IS NOT NULL")]
+        audios = [row[0] for row in con.execute(
+            "SELECT archived_to FROM seen WHERE archived_to IS NOT NULL")]
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        con.close()
+
+    def same(recorded):
+        try:
+            return Path(recorded).resolve() == target
+        except (OSError, RuntimeError):
+            return False
+
+    if any(same(note) for note in notes):
+        return True
+    profiles = profiles_for_config(config)
+    profile, comparison = profiles[-1], len(profiles) > 1
+    for archived in audios:
+        audio = Path(archived)
+        layout = completed_layout(audio, profile, comparison)
+        if layout is None:
+            continue
+        try:
+            note = json.loads(artifact_path(audio, profile, ".complete.json", layout)
+                              .read_text(encoding="utf-8")).get("note")
+        except (OSError, json.JSONDecodeError):
+            continue
+        if note and same(note):
+            return True
+    return False
+
+
+def iso_date(text):
+    """A date as YYYY-MM-DD with its zeros, or ValueError: "2026-12-1" passes
+    strptime but matches nothing when compared as text."""
+    return datetime.strptime(str(text).strip(), "%Y-%m-%d").strftime("%Y-%m-%d")
 
 
 def search(params):
@@ -489,7 +550,10 @@ def search(params):
     since = params.get("since", [""])[0].strip()
     speaker = params.get("speaker", [""])[0].strip()
     if since:
-        command += ["--since", since]
+        try:
+            command += ["--since", iso_date(since)]
+        except ValueError:
+            raise RuntimeError("the date must look like 2026-12-01") from None
     if speaker:
         command += ["--speaker", speaker]
     command += ["--"] + words
@@ -515,20 +579,33 @@ def log_tail(lines=200):
 class Jobs:
     """Background commands started from the panel, with their output kept for the page."""
 
+    KEEP = 50
+
     def __init__(self):
         self.lock = threading.Lock()
         self.items = {}
+        self.commands = {}
         self.counter = 0
 
     def start(self, kind, params):
         command, label = job_command(kind, params or {})
         with self.lock:
+            # A double-click must not run (and pay for) the same thing twice.
+            for ident, running in self.commands.items():
+                if running == command and self.items[ident]["status"] == "running":
+                    return self.items[ident]
             self.counter += 1
             ident = self.counter
             job = {"id": ident, "kind": kind, "label": label, "status": "running",
                    "started": datetime.now().isoformat(timespec="seconds"),
                    "finished": None, "returncode": None, "output": ""}
             self.items[ident] = job
+            self.commands[ident] = command
+            # The server runs for weeks: keep the newest jobs only.
+            for old in sorted(self.items)[:-self.KEEP]:
+                if self.items[old]["status"] != "running":
+                    del self.items[old]
+                    self.commands.pop(old, None)
         threading.Thread(target=self._run, args=(job, command), daemon=True).start()
         return job
 
@@ -579,8 +656,7 @@ def job_command(kind, params):
     if kind == "retry":
         return script("sessions.py") + ["retry"] + extra, "Summarize sessions without a summary"
     if kind == "rebuild":
-        date = str(params.get("date", "")).strip()
-        datetime.strptime(date, "%Y-%m-%d")
+        date = iso_date(params.get("date", ""))
         return script("sessions.py") + ["rebuild", "--date", date], f"Rebuild sessions for {date}"
     if kind == "test-backend":
         return script("sessions.py") + ["test-backend"] + extra, "Test the summary backend"
@@ -588,6 +664,8 @@ def job_command(kind, params):
         return script("search.py") + ["--index"], "Refresh the search index"
     if kind == "doctor":
         return script("doctor.py"), "Run the doctor"
+    if kind == "retry-failed":
+        return script("transcribe.py") + ["--forget-failures"], "Retry failed recordings"
     if kind == "model-cache":
         action, profile = params.get("action"), params.get("profile", "both")
         if action not in ("status", "download", "remove") or profile not in ("fast", "accurate", "both"):
@@ -711,12 +789,10 @@ class Handler(BaseHTTPRequestHandler):
             supplied = params.get("token", [""])[0]
             nonce = params.get("nonce", [""])[0]
             if supplied and self.authorized_token(supplied) or nonce and self.server.redeem_nonce(nonce):
-                self.send_response(HTTPStatus.SEE_OTHER)
-                self.send_header("Location", "/")
-                self.send_header("Set-Cookie",
-                                 f"panel_token={self.server.token}; HttpOnly; SameSite=Strict; Path=/")
-                self.end_headers()
-                return None
+                # A page that moves on to "/", not a redirect: after a redirect the
+                # browser still counts the request as coming from the site the link
+                # was clicked on (webmail, a chat page) and withholds the cookie.
+                return self.send_page(ENTER_PAGE, cookie=self.server.token)
             if not self.authorized():
                 return self.send_page(LOCKED_PAGE, HTTPStatus.UNAUTHORIZED)
             try:
@@ -753,7 +829,10 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/vaults":
                 return self.send_json([str(v) for v in setup_module.find_vaults()])
             if url.path == "/api/link":
-                return self.send_json({"url": panel_url(for_network=True)})
+                # The address this server really listens on, not the one in the
+                # settings: a changed setting only applies after a restart.
+                host, port = self.server.server_address[:2]
+                return self.send_json({"url": panel_url(host, port, for_network=True)})
             return self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
         except Exception as exc:
             return self.send_json({"error": f"{type(exc).__name__}: {exc}"},
@@ -771,7 +850,15 @@ class Handler(BaseHTTPRequestHandler):
                 failures = save_config(body.get("values", {}))
                 if failures:
                     return self.send_json({"ok": False, "failures": failures}, HTTPStatus.BAD_REQUEST)
-                return self.send_json({"ok": True})
+                reply = {"ok": True}
+                host, port = self.server.server_address[:2]
+                wanted = bind_settings()
+                if (wanted[0] if wanted[0] != "localhost" else "127.0.0.1", wanted[1]) != (host, port):
+                    reply["notice"] = (
+                        f"Saved. The panel still listens on {host}:{port}; the new address "
+                        f"({wanted[0]}:{wanted[1]}) applies after the panel restarts: log out and "
+                        "back in, or run: systemctl --user restart usb-audio-transcriber-panel.service")
+                return self.send_json(reply)
             if url.path == "/api/jobs":
                 job = JOBS.start(body.get("kind", ""), body.get("params", {}))
                 return self.send_json(job, HTTPStatus.ACCEPTED)
@@ -796,6 +883,9 @@ class Handler(BaseHTTPRequestHandler):
                                   HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
+ENTER_PAGE = """<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+<meta http-equiv="refresh" content="0;url=/"><title>USB Audio Transcriber</title>
+<p><a href="/">Open the panel</a></p>"""
 LOCKED_PAGE = """<!doctype html><meta charset="utf-8"><title>USB Audio Transcriber</title>
 <style>body{font-family:system-ui,sans-serif;max-width:40rem;margin:4rem auto;padding:0 1rem;color:#222}
 code{background:#eee;padding:.1rem .3rem;border-radius:.2rem}</style>

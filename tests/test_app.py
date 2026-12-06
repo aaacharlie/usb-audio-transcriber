@@ -71,6 +71,27 @@ class NoteParsingTests(unittest.TestCase):
         escape = lambda s: s.replace("&", "&amp;").replace("<", "&lt;")  # noqa: E731
         self.assertEqual(self.app.highlight_markup("fix the [roof] <now>", escape),
                          "fix the <b>roof</b> &lt;now>")
+        quote = lambda s: s.replace("&", "&amp;").replace("'", "&apos;")  # noqa: E731
+        self.assertEqual(self.app.highlight_markup("I [don't] know [R&D]", quote),
+                         "I <b>don&apos;t</b> know <b>R&amp;D</b>", "the match is escaped once, not twice")
+
+    def test_lists_reload_when_the_pipeline_changes_what_they_would_show(self):
+        marks = self.app.library_marks
+        idle = {"counts": {"recordings": 3, "sessions": 1, "summarized": 1}, "queued": 0,
+                "progress": {"active": False}}
+        self.assertEqual(marks(idle), marks(dict(idle)))
+        imported = {**idle, "counts": {**idle["counts"], "recordings": 4}, "queued": 1}
+        self.assertNotEqual(marks(imported)[0], marks(idle)[0])
+        self.assertEqual(marks(imported)[1], marks(idle)[1], "the sessions list has nothing new")
+        summarized = {**idle, "counts": {**idle["counts"], "summarized": 2}}
+        self.assertNotEqual(marks(summarized)[1], marks(idle)[1])
+        self.assertEqual(marks({}), ((None, None, False), (None, None)))
+
+    def test_only_edited_settings_are_saved(self):
+        loaded = {"SESSION_SUBJECT": "old subject", "FILE_SUMMARY": "1", "PURGE_DEVICE": "0"}
+        edited = {**loaded, "FILE_SUMMARY": "0"}
+        self.assertEqual(self.app.changed_values(edited, loaded), {"FILE_SUMMARY": "0"})
+        self.assertEqual(self.app.changed_values(loaded, loaded), {})
 
 
 class ApiTests(unittest.TestCase):

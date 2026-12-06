@@ -545,9 +545,6 @@ class TranscriberProfileTests(unittest.TestCase):
 
             class FailingModel:
                 def __init__(self, model_id, **kwargs):
-                    pass
-
-                def transcribe(self, path, **kwargs):
                     raise RuntimeError("model crashed")
 
             connections = []
@@ -628,6 +625,10 @@ class TranscriberProfileTests(unittest.TestCase):
             self.assertFalse(
                 module.artifacts_complete(audio, profile, comparison=False)
             )
+            self.assertIsNone(module.read_failure(audio),
+                              "a write that fails is the machine's problem, not the recording's")
+            self.assertEqual(list((root / "vault").glob("*.md")), [],
+                             "the note of an unfinished pass must not stay in the vault")
             with closing(sqlite3.connect(state_db)) as connection:
                 transcribed = connection.execute(
                     "SELECT transcribed FROM seen"

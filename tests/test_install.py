@@ -261,6 +261,43 @@ class UninstallTests(unittest.TestCase):
             self.assertFalse((install_root / "bin").exists())
             self.assertFalse((install_root / "venv").exists())
 
+    def test_uninstall_leaves_the_pipx_commands_units_alone(self):
+        # After switching to the pipx package, tidying up the old copy with its
+        # uninstall.sh must not remove the units the pipx command installed.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            calls = root / "systemctl-calls"
+            systemctl = fake_bin / "systemctl"
+            systemctl.write_text(f"#!/usr/bin/env bash\necho \"$*\" >> '{calls}'\n", encoding="utf-8")
+            systemctl.chmod(systemctl.stat().st_mode | stat.S_IXUSR)
+            unit_dir = root / "config" / "systemd" / "user"
+            unit_dir.mkdir(parents=True)
+            service = unit_dir / "usb-audio-transcriber.service"
+            service.write_text('[Service]\nType=oneshot\nExecStart="/home/me/.local/pipx/venvs/'
+                               'usb-audio-transcriber/bin/usb-audio-transcriber" cycle\n', encoding="utf-8")
+            desktop = root / "data" / "applications" / "io.github.aaacharlie.UsbAudioTranscriber.desktop"
+            desktop.parent.mkdir(parents=True)
+            desktop.write_text("[Desktop Entry]\n", encoding="utf-8")
+            deployed = root / "data" / "usb-audio-transcriber"
+            (deployed / "bin").mkdir(parents=True)
+            (deployed / "config.env").write_text("X=1\n", encoding="utf-8")
+            env = os.environ | {"HOME": str(root / "home"), "XDG_DATA_HOME": str(root / "data"),
+                                "XDG_CONFIG_HOME": str(root / "config"),
+                                "PATH": f"{fake_bin}:/usr/bin:/bin"}
+
+            result = subprocess.run(["bash", str(ROOT / "uninstall.sh")], capture_output=True,
+                                    text=True, env=env, check=False)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(service.exists())
+            self.assertTrue(desktop.exists())
+            self.assertFalse(calls.exists(), "no unit was disabled")
+            self.assertFalse((deployed / "bin").exists(), "the old copy's program files are removed")
+            self.assertTrue((deployed / "config.env").exists())
+            self.assertIn("pipx command", result.stdout)
+
     def test_uninstall_removes_the_plug_in_trigger_units(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -4,7 +4,48 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-06
+
+A review after three months without changes: a dependency released in the meantime broke every new installation, and several things that only show up in daily use are fixed.
+
 ### Fixed
+
+- **New installations could not transcribe anything.** PyAV 19 (released 2026-09-29) removed an option that faster-whisper 1.2.1 passes when it opens a file, so every recording failed with `open() got an unexpected keyword argument 'metadata_errors'` on any installation made since then, including `pipx install usb-audio-transcriber`. The package and `requirements.txt` now require `av<19`; re-running the installer or `usb-audio-transcriber update` repairs an affected installation.
+- One recording that cannot be decoded (cut off by a dead battery, an unknown codec) no longer stops every recording queued behind it and no longer fails the cycle every minute. The others are transcribed; the bad one is attempted three times, then set aside with a single notification, listed as failed in the panel, named in its session note, and tried again once a day, or right after the next update. Only a failure to decode or transcribe counts against a recording: an unreachable notes folder or a full disk still fails the cycle, sets nothing aside, and is tried again a minute later.
+- A cycle that fails for a reason that is not one recording's (the model cannot be downloaded, the disk is full) sends its notification once, then every six hours, instead of every minute.
+- Recordings left on the recorder, or in a watched folder, were read in full and waited on for three seconds each, on every one-minute cycle: a recorder holding a hundred files made each cycle take five minutes. Files already imported and transcribed are now recognised by path, size, and modification time without being read, and new files share one three-second wait. Purging is unchanged: a file is deleted from the recorder only after a fresh checksum of both copies.
+- Every cycle re-read the transcript of every recording ever made to look for new sessions; recordings already in a session note are now skipped before any file is opened, and the transcription libraries are loaded only when the queue has work.
+- `pipeline.log` grew without limit (a few lines every minute, for as long as the machine is on). Past about 5 MB it is kept as `pipeline.log.1` and a new log starts.
+- Summary errors from an HTTP backend say what the server said ("model not found", "insufficient credits") and a refused request (4xx) is no longer sent three times; busy and failing servers (429, 5xx) are still retried.
+- A session summary that failed because the machine was offline or the service was busy stayed missing until someone ran `sessions.py retry`. It is now tried again automatically (after 5, 15, 45, and 135 minutes; five attempts in all), and a notification arrives when the summary is added. The summary replaces the one line that reported the failure, so anything typed into the note meanwhile is kept, and a note whose failure line was removed is never touched.
+- A session with no transcribed speech is not sent to the summary model.
+- `sessions.py rebuild --date` on a day older than `SESSION_BACKFILL_DAYS` deleted the summarized notes and wrote new ones without a summary; rebuilt sessions are now summarized again.
+- A long recording still waiting to be transcribed no longer splits its session in two: a recording of unknown length stays with the recordings before it until it is done.
+- A recording under a symlinked `ARCHIVE_DIR` was never marked as transcribed, so it was queued again on every cycle.
+- A note written just before a failed completion marker is removed, so the next attempt does not leave a second copy in the vault.
+- The panel's waiting count accepts `AUDIO_EXTS` written with dots; the drive that purging skips is named by its mount point in the log; the progress window stays open through a long silent phase (first model download, speaker labelling).
+- The doctor rejects an empty `RECORDER_DIR` when no watched folder is set, names a `config.env` that is not UTF-8 instead of crashing, and warns that `WHISPER_TASK=translate` does nothing with the English-only fast model.
+- A test that passed only on machines without `ffmpeg` (every CI runner, no real installation) now passes everywhere, and the installer tests no longer start the setup wizard when run from a terminal.
+
+Found by three independent reviews of the panel, the installers, and the September fixes (every item reproduced, or traced through the source where it needs real hardware):
+
+- The one-minute timer never ran in a login session that began more than two minutes after boot: with `OnBootSec=` and `Persistent=true` systemd left it "elapsed" with no next run, so only plugging in the recorder started a cycle and watched folders were never polled. The timer now counts from the start of the user's session (`OnStartupSec=`), and installing restarts a running timer so the new unit applies. Not reproducible in a container; `systemctl --user list-timers usb-audio-transcriber.timer` shows the next run.
+- Summarize, Retry, and Rebuild pressed in the panel during a transcription waited five minutes and then failed, because the September fix made them take the lock a cycle holds for the whole transcription. Session notes now have their own lock: a panel job runs at once, two session runs still never overlap, and a missing summary backend is reported immediately.
+- A summary that failed was shown in the panel as "done": `sessions.py summarize` and `retry` now exit with status 1 when a summary did not succeed.
+- `sessions.py rebuild` no longer deletes notes that carry summaries when no summary backend is usable to write them again.
+- With `PURGE_DEVICE=1`, recordings on an SD card in the computer's own card slot were imported but never purged (the kernel does not mark those slots removable); the card's type now decides. Leftover-copy cleanup only removes files named like this program's own partial copies.
+- A setting pasted with a Unicode line separator (common in text copied from a web page) was cut in two, and the second half could set another setting; `config.env` is now split at real line ends only and such a value is refused. A new API key pasted beside the dots of a saved one is stored without the dots.
+- Panel and window: the recordings and sessions lists follow the pipeline instead of showing what was true when the window opened; saving settings writes only the fields changed in that window, so a form left open no longer reverts changes made elsewhere; a double-click runs a job once; notes stay readable after the notes folder is changed; a date typed as `2026-12-1` is understood; the private link works when clicked on a web page (webmail, a chat); the link on the Tools page names the address the panel really listens on, and saving a new address says that a restart applies it; the server keeps only its newest fifty jobs. Window only: the jump to "Latest action" lands correctly on a scrolled page, and search hits no longer show `&apos;`.
+- Running the old copy's `uninstall.sh` after switching to the pipx package removed the pipx command's units and menu entry (and the reverse); each uninstaller now leaves the other layout's units alone. A custom data root given once with `--root` is remembered by later `install` and `update` runs, and a relative one is made absolute.
+- CI runs on Python 3.14 as well as 3.12 and uses current versions of the GitHub actions.
+
+### Added
+
+- The doctor decodes a moment of silence the way a transcription does (`OK  audio decoding`), so a decoding library that no longer fits is found at install time, with the command that fixes it.
+- `transcribe.py --redo NAME` queues an archived recording for a fresh transcription (`*` and `?` allowed, so a date prefix redoes a day), which is what the documentation used to promise for deleting a `.complete.json` by hand.
+- `transcribe.py --forget-failures`, and **Retry failed recordings** on the panel's Tools page, try set-aside recordings on the next cycle instead of the next day.
+
+### Fixed in September, first released here
 
 Findings of the 2026-09-08 bug hunt (eleven reviewing agents, every finding reproduced or traced before it was fixed); the rest are tracked in issue #26.
 

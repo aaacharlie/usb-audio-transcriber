@@ -28,11 +28,26 @@ def unquote(raw):
     return raw
 
 
+def lines_of(text):
+    """The lines of a config.env: split at "\n" only. str.splitlines() also splits
+    at the Unicode line separators that text copied from a web page can carry,
+    which would turn the rest of a value into another setting."""
+    lines = [line.rstrip("\r") for line in text.split("\n")]
+    if lines and lines[-1] == "":  # the file's final newline is not an empty last line
+        lines.pop()
+    return lines
+
+
+def has_line_break(value):
+    """Whether a value holds a line separator of any kind Python knows."""
+    return "".join(str(value).splitlines()) != str(value)
+
+
 def quote(value):
     """The KEY="value" form of a value, the inverse of unquote(); line breaks are refused
     because a second line would be read as another setting."""
     value = str(value)
-    if "\n" in value or "\r" in value:
+    if has_line_break(value):
         raise ValueError("a setting cannot contain a line break")
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -40,7 +55,7 @@ def quote(value):
 def load(path=None):
     cfg = {}
     path = ROOT / "config.env" if path is None else Path(path)
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in lines_of(path.read_text(encoding="utf-8")):
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
