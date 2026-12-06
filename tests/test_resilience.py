@@ -52,7 +52,7 @@ class PickyModel:
 class Transcriber:
     """A queue of archived recordings behind symlinks, as ingest leaves it."""
 
-    def __init__(self, root, names, archive=None):
+    def __init__(self, root, names, archive=None, **extra):
         self.root = root
         self.archive = archive or root / "archive"
         self.queue = root / "queue"
@@ -71,7 +71,7 @@ class Transcriber:
         self.module = load_script("transcribe", {
             "QUEUE_DIR": str(self.queue), "VAULT_DIR": str(self.vault),
             "STATE_DB": str(self.state), "AUDIO_EXTS": "wav",
-            "WHISPER_MODEL_PROFILE": "fast",
+            "WHISPER_MODEL_PROFILE": "fast", **extra,
         })
         self.progress = {}
         PickyModel.loaded = 0

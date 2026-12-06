@@ -32,7 +32,7 @@ class DoctorConfigTests(unittest.TestCase):
         })
 
         self.assertIn(
-            "invalid WHISPER_MODEL_PROFILE: model profile must be fast, accurate, or both",
+            "invalid WHISPER_MODEL_PROFILE: model profile must be fast, turbo, accurate, or both",
             failures,
         )
 

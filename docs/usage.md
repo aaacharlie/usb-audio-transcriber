@@ -176,6 +176,25 @@ Hits are printed newest recording first, each with the note name, the timestamp 
 
 The index refreshes at the end of every cycle and before each search, reading only sidecars that changed; `search.py --index` refreshes it by hand. Words are matched by stem, so "leaks" finds "leak"; `--raw` passes FTS5 syntax through unchanged (`roof OR gutter`, `"front door"`). The exit code is 0 with hits, 1 without, 2 on an error, like `grep`.
 
+## Keep the archive small
+
+Audio is by far the largest thing this program keeps: a WAV recorder fills about 600 MB an hour. Set an age, in Settings or in `config.env`:
+
+```ini
+ARCHIVE_COMPRESS_DAYS="30"
+```
+
+A recording older than that, once transcribed, is converted to Opus at speech quality and the original is removed. A WAV shrinks to a few percent of its size; an MP3 to about a quarter. Notes, session notes, search, playback, and `transcribe.py --redo` keep working, because the transcript files follow the audio to its new name and the transcript note's `audio:` line is updated. Speech stays clear; the copy is not bit-identical, so leave the setting empty for recordings you need exactly as recorded.
+
+It happens by itself at the end of a cycle, for at most five minutes an hour, so a large backlog is worked off over a few days without slowing anything down. To do it now, or to see what would be done:
+
+```bash
+$PYTHON $APP/bin/housekeeping.py --now
+$PYTHON $APP/bin/housekeeping.py --dry-run
+```
+
+The original is deleted only after the compressed copy exists, has the same length, and is flushed to disk. A recording that does not shrink by at least 30 percent, cannot be converted, is still queued, or failed to transcribe is left exactly as it is. An interrupted run is finished by the next one. Home in the control panel shows the archive's size.
+
 ## Manage model caches
 
 Run cache commands with the installed virtual environment:

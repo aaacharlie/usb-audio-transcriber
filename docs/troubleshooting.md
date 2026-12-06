@@ -134,6 +134,12 @@ The window needs the GTK bindings for the system's `python3`: on Debian and Ubun
 
 The desktop matches a running window to its menu entry by name, and versions before 1.1.0 installed the entry under a different name than the window's id; and GTK trusts an icon-theme cache (`~/.local/share/icons/hicolor/icon-theme.cache`, left behind by other installers) until the theme folder itself changes, which hid a renamed icon. The installer now names the icon by its full path in the menu entry, bumps the theme folder, and refreshes a cache where one exists. Update, close the window, and open it again from the menu. If the old entry lingers in the menu, `~/.local/share/applications/usb-audio-transcriber.desktop` can be deleted by hand; a stubborn dock is cured by logging out and in.
 
+## Clicking a time in a note does not play the recording
+
+- In the desktop window, playback needs GStreamer: `sudo apt install libgtk-4-media-gstreamer gstreamer1.0-plugins-good`. The window says so when it is missing. The web page (`panel.py open --web`) plays without it.
+- The time is a link only where the panel knows the recording: a transcript note, or a section of a session note. A recording whose archived audio was deleted cannot be played.
+- A phone's browser may not play a compressed (`.opus`) recording; current Chrome and Firefox do.
+
 ## The control panel does not open
 
 - `systemctl --user status usb-audio-transcriber-panel.service` shows whether the server is running; `bin/panel.py open` (`usb-audio-transcriber panel open` with pipx) starts one itself and prints the link.

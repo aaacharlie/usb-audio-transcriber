@@ -81,7 +81,8 @@ def check_config(config):
             "HF_TOKEN is required when DIARIZATION=1 (pyannote models are gated on "
             "Hugging Face)"
         )
-    for name in ("DIARIZATION_MIN_SPEAKERS", "DIARIZATION_MAX_SPEAKERS"):
+    for name in ("DIARIZATION_MIN_SPEAKERS", "DIARIZATION_MAX_SPEAKERS", "WHISPER_THREADS",
+                 "ARCHIVE_COMPRESS_DAYS"):
         value = config.get(name, "").strip()
         if value:
             try:
@@ -247,6 +248,22 @@ def decoder_failure():
     return None
 
 
+def compression_problem():
+    """Why old recordings could not be compressed on this machine, or None."""
+    if shutil.which("ffprobe") is None:
+        return ("ARCHIVE_COMPRESS_DAYS is set but ffprobe is missing, so nothing will be "
+                "compressed; it comes with ffmpeg: sudo apt install ffmpeg")
+    try:
+        encoders = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True,
+                                  text=True, check=False, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None  # a missing ffmpeg is reported by the command check
+    if "libopus" not in encoders:
+        return ("ARCHIVE_COMPRESS_DAYS is set but this ffmpeg has no Opus encoder (libopus), "
+                "so nothing will be compressed")
+    return None
+
+
 def systemd_state(unit, operation):
     result = subprocess.run(
         ["systemctl", "--user", operation, unit],
@@ -308,9 +325,20 @@ def main(argv=None):
         else:
             failures.append(f"Python package: {package} not importable")
     task = config.get("WHISPER_TASK", "transcribe").strip() or "transcribe"
-    if task == "translate" and config.get("WHISPER_MODEL_PROFILE", "").strip() in ("fast", "both"):
+    chosen_profile = config.get("WHISPER_MODEL_PROFILE", "").strip()
+    if task == "translate" and chosen_profile in ("fast", "both"):
         warnings.append("WHISPER_TASK=translate with the fast profile: distil-large-v3 was trained "
                         "on English only and does not translate; use WHISPER_MODEL_PROFILE=\"accurate\"")
+    if task == "translate" and chosen_profile == "turbo":
+        warnings.append("WHISPER_TASK=translate with the turbo profile: large-v3-turbo was not "
+                        "trained to translate; use WHISPER_MODEL_PROFILE=\"accurate\"")
+    if len(config.get("WHISPER_VOCABULARY", "")) > 800:
+        warnings.append("WHISPER_VOCABULARY is long: the model reads only about 200 words of "
+                        "hints, so the end of the list is ignored; keep the terms that matter most")
+    if config.get("ARCHIVE_COMPRESS_DAYS", "").strip():
+        problem = compression_problem()
+        if problem:
+            warnings.append(problem)
     decoding = decoder_failure()
     if decoding:
         failures.append(decoding)

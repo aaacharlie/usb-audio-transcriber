@@ -31,7 +31,7 @@ TITLE = "USB Audio Transcriber"
 APP_ICON_FILE = Path(__file__).resolve().parent.parent / "share" / f"{APP_ID}.svg"
 BACKENDS = [("", "Configured backend"), ("command", "Command-line tool (Codex, Claude Code, ...)"),
             ("openai", "Local model (Ollama)"), ("openrouter", "OpenRouter")]
-PROFILES = ["fast", "accurate", "both"]
+PROFILES = ["fast", "turbo", "accurate", "both"]
 GI_HINT = ("The desktop window needs the GTK bindings: sudo apt install python3-gi "
            "gir1.2-gtk-4.0 gir1.2-adw-1  (opening the web panel instead)")
 
@@ -198,6 +198,45 @@ def parse_note(text):
         elif line.strip():
             blocks.append(("paragraph", inline_runs(line)))
     return blocks
+
+
+STAMP = re.compile(r"^\[(\d+):(\d{2}):(\d{2})\]")
+
+
+def stamp_seconds(text):
+    """(seconds, length of the stamp) for text that starts with a transcript
+    time such as "[0:01:23]", or None."""
+    match = STAMP.match(text)
+    if not match:
+        return None
+    hours, minutes, seconds = (int(part) for part in match.groups())
+    return hours * 3600 + minutes * 60 + seconds, match.end()
+
+
+def section_audio(heading, sections, position):
+    """The recording a session note's "### 09:05 - title" section belongs to:
+    matched by title, or by position when the recording was transcribed again
+    and renamed since. Returns (audio or None, is this a recording section)."""
+    if not sections or not re.match(r"^\d{2}:\d{2} - ", heading):
+        return None, False
+    for section in sections:
+        if heading.endswith(" - " + section.get("title", "")):
+            return section.get("audio"), True
+    if position < len(sections):
+        return sections[position].get("audio"), True
+    return None, True
+
+
+def archive_text(status):
+    """The Home page's line about the audio archive's size."""
+    usage = (status or {}).get("archive")
+    if not usage:
+        return "measuring…"
+    text = f"{usage['size']} in {usage['files']} files"
+    if usage.get("compressed"):
+        text += f" ({usage['compressed']} compressed)"
+    days = (status or {}).get("compress_days")
+    return text + (f", compressed after {days} days" if days else "")
 
 
 def library_marks(status):
@@ -401,6 +440,13 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             header = Adw.HeaderBar()
             header.pack_start(button("Open in your editor", lambda: parent.open_path(self.path)))
             box.append(header)
+            # Shown once a transcript line's time is clicked: plays the recording from there.
+            self.controls = Gtk.MediaControls(visible=False, margin_start=14, margin_end=14,
+                                              margin_top=8)
+            box.append(self.controls)
+            self.media = None
+            self.playing = None
+            self.connect("close-request", self.on_close)
             self.view = Gtk.TextView(editable=False, cursor_visible=False,
                                      wrap_mode=Gtk.WrapMode.WORD_CHAR,
                                      left_margin=20, right_margin=20, top_margin=14, bottom_margin=20)
@@ -412,7 +458,7 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             self.view.add_controller(click)
             self.tags = {}
             self.make_tags()
-            self.render(note["text"])
+            self.render(note["text"], note)
 
         def make_tags(self):
             table = self.view.get_buffer().get_tag_table()
@@ -431,13 +477,35 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
                 table.add(tag)
                 self.tags[name] = tag
 
-        def render(self, text):
+        def render(self, text, note=None):
             buffer = self.view.get_buffer()
             buffer.set_text("")
             self.links = []
+            self.plays = []
+            # The recording the lines below belong to: the note's own, or in a
+            # session note the one of the latest "### time - title" section.
+            audio = (note or {}).get("audio")
+            sections = (note or {}).get("sections") or []
+            position = 0
             end = buffer.get_end_iter
             for block in parse_note(text):
                 kind = block[0]
+                if kind == "heading" and block[1] == 3:
+                    found, is_section = section_audio("".join(t for _, t in block[2]), sections, position)
+                    if is_section:
+                        audio, position = found, position + 1
+                if kind == "paragraph" and audio and block[1] and block[1][0][0] == "bold":
+                    stamp = stamp_seconds(block[1][0][1])
+                    if stamp:
+                        seconds, length = stamp
+                        bold = block[1][0][1]
+                        start = buffer.get_end_iter().get_offset()
+                        buffer.insert_with_tags(end(), bold[:length], self.tags["bold"], self.tags["link"])
+                        self.plays.append((start, start + length, audio, seconds))
+                        rest = [("bold", bold[length:])] if bold[length:] else []
+                        self.insert_runs(buffer, rest + list(block[1][1:]))
+                        buffer.insert(end(), "\n\n")
+                        continue
                 if kind == "meta":
                     for key, value in block[1]:
                         buffer.insert_with_tags(end(), f"{key}: {value}\n", self.tags["meta"])
@@ -481,11 +549,54 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
                 if start <= offset < end:
                     self.parent.view_note(self.parent.vault_path(target + ".md"), self)
                     return
+            for start, end, audio, seconds in self.plays:
+                if start <= offset < end:
+                    self.play_from(audio, seconds)
+                    return
+
+        def play_from(self, audio, seconds):
+            """Play a recording from `seconds`. The file is read from this machine's
+            disk, which is where the panel server normally runs."""
+            if not os.path.exists(audio):
+                self.parent.toast("The recording is not on this machine; play it from the web page instead.")
+                return
+            if self.playing != audio:
+                if self.media is not None:
+                    self.media.pause()
+                self.media = Gtk.MediaFile.new_for_filename(audio)
+                self.media.connect("notify::error", self.on_media_error)
+                self.controls.set_media_stream(self.media)
+                self.playing = audio
+            self.controls.set_visible(True)
+            media, target = self.media, int(seconds * 1_000_000)
+
+            def start(*_):
+                if media.is_prepared():
+                    media.seek(target)
+                    media.play()
+            if media.is_prepared():
+                start()
+            else:
+                media.connect("notify::prepared", start)
+                media.play()  # starts loading; the seek follows once it is ready
+
+        def on_media_error(self, media, _param):
+            error = media.get_error()
+            if error is not None:
+                self.controls.set_visible(False)
+                self.playing = None
+                self.parent.toast("Cannot play audio here. Install GStreamer for GTK: "
+                                  "sudo apt install libgtk-4-media-gstreamer gstreamer1.0-plugins-good")
+
+        def on_close(self, *_):
+            if self.media is not None:
+                self.media.pause()
+            return False
 
         def show_note(self, note):
             self.path = note["path"]
             self.set_title(Path(note["path"]).name)
-            self.render(note["text"])
+            self.render(note["text"], note)
 
     class Window(Adw.ApplicationWindow):
         def __init__(self, app):
@@ -629,7 +740,8 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             library = group("Library")
             for key, title, icon in (("recordings", "Recordings", "folder-music-symbolic"),
                                      ("sessions", "Sessions", "emblem-documents-symbolic"),
-                                     ("summarized", "Sessions with a summary", "starred-symbolic")):
+                                     ("summarized", "Sessions with a summary", "starred-symbolic"),
+                                     ("archive", "Audio archive", "drive-harddisk-symbolic")):
                 row, value = value_row(title, icon=icon)
                 self.home[key] = value
                 library.add(row)
@@ -650,6 +762,7 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             whisper = group("Whisper")
             for key, title, icon in (("profile", "Profile", "preferences-system-symbolic"),
                                      ("fast", "fast (distil-large-v3)", "folder-download-symbolic"),
+                                     ("turbo", "turbo (large-v3-turbo)", "folder-download-symbolic"),
                                      ("accurate", "accurate (large-v3)", "folder-download-symbolic"),
                                      ("disk", "Disk free", "drive-harddisk-symbolic")):
                 row, value = value_row(title, icon=icon)
@@ -701,6 +814,7 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
                 self.hero_progress.set_fraction(max(0.0, min(1.0, float(percent) / 100.0)))
             for key in ("recordings", "sessions", "summarized"):
                 self.home[key].set_text(str(counts.get(key, 0)))
+            self.home["archive"].set_text(archive_text(s))
             summaries = s.get("summaries") or {}
             self.set_pill_value(self.home["backend"], f"{summaries.get('backend') or 'none'}",
                                 "ok" if summaries.get("ready") else "warn",
@@ -1202,8 +1316,14 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             failed.set_header_suffix(button("Retry failed recordings",
                                             lambda: self.start_job("retry-failed", {})))
             box.append(failed)
+            old = group("Old recordings",
+                        "Converts transcribed recordings older than the age set in Settings to a much "
+                        "smaller format. It also happens by itself, a little each hour.")
+            old.set_header_suffix(button("Compress old recordings",
+                                         lambda: self.start_job("compress", {})))
+            box.append(old)
             models = group("Whisper models")
-            self.profile_picker = Adw.ComboRow(title="Profile", subtitle="fast is distil-large-v3, accurate is large-v3")
+            self.profile_picker = Adw.ComboRow(title="Profile", subtitle="fast is distil-large-v3, turbo is large-v3-turbo, accurate is large-v3")
             self.profile_picker.set_model(Gtk.StringList.new(PROFILES))
             models.add(self.profile_picker)
             row = Adw.ActionRow(title="Model cache")

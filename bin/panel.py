@@ -65,6 +65,10 @@ GI_PROBE = ("import gi; gi.require_version('Gtk', '4.0'); gi.require_version('Ad
             "from gi.repository import Gtk, Adw")
 SECRET_PLACEHOLDER = "********"
 ALLOWED_NOTE_SUFFIXES = {".md", ".txt", ".json"}
+# What the audio endpoint may serve, with the type a browser needs to play it.
+AUDIO_TYPES = {".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".mp4": "audio/mp4",
+               ".aac": "audio/aac", ".ogg": "audio/ogg", ".opus": "audio/ogg", ".flac": "audio/flac",
+               ".wma": "audio/x-ms-wma", ".webm": "audio/webm"}
 
 # The settings form is generated from this. Every key in config.example.env
 # should appear here so nothing needs hand-editing.
@@ -78,6 +82,10 @@ SETTINGS = [
          "help": "Recordings waiting to be transcribed."},
         {"key": "STATE_DB", "label": "State database", "type": "path",
          "help": "Deduplication, sessions, and the search index."},
+        {"key": "ARCHIVE_COMPRESS_DAYS", "label": "Compress recordings older than (days)", "type": "int",
+         "help": "Transcribed recordings past this age are converted to Opus at speech quality "
+                 "(a WAV shrinks to a few percent of its size); notes, search, and playback keep "
+                 "working. Empty keeps every recording exactly as imported."},
     ]},
     {"title": "Recorder and folders", "fields": [
         {"key": "RECORDER_DIR", "label": "Folder name on the recorder", "type": "text",
@@ -91,8 +99,16 @@ SETTINGS = [
     ]},
     {"title": "Transcription", "fields": [
         {"key": "WHISPER_MODEL_PROFILE", "label": "Model", "type": "choice",
-         "choices": ["fast", "accurate", "both"],
-         "help": "fast is distil-large-v3, accurate is large-v3, both runs an A/B comparison."},
+         "choices": ["fast", "turbo", "accurate", "both"],
+         "help": "fast is distil-large-v3 (English). turbo is large-v3-turbo: close to accurate, "
+                 "several times quicker, many languages. accurate is large-v3. "
+                 "both runs fast and accurate side by side."},
+        {"key": "WHISPER_VOCABULARY", "label": "Names and terms you say often", "type": "text",
+         "help": "Separated by commas, for example: Marisol Okafor, Elm Street, escrow, HVAC. "
+                 "The model then spells them your way. Keep it to a few dozen."},
+        {"key": "WHISPER_THREADS", "label": "Processor threads for transcription", "type": "int",
+         "help": "Empty uses every thread, which is quickest but can make the machine sluggish. "
+                 "Half your processor's threads keeps it responsive."},
         {"key": "WHISPER_LANG", "label": "Language code", "type": "text",
          "help": "For example en. Empty means detect automatically."},
         {"key": "WHISPER_TASK", "label": "Task", "type": "choice",
@@ -161,7 +177,10 @@ DEFAULTS = {
     'AUDIO_EXTS': 'mp3,wav,m4a',
     'WATCH_DIRS': '',
     'PURGE_DEVICE': '0',
+    'ARCHIVE_COMPRESS_DAYS': '',
     'WHISPER_MODEL_PROFILE': 'fast',
+    'WHISPER_VOCABULARY': '',
+    'WHISPER_THREADS': '',
     'WHISPER_LANG': 'en',
     'WHISPER_TASK': 'transcribe',
     'WHISPER_DEVICE': 'cpu',
@@ -339,12 +358,55 @@ class RecorderWatch:
 RECORDER = RecorderWatch()
 
 
+class ArchiveWatch(RecorderWatch):
+    """How much disk the archived audio takes, measured in the background at
+    most every five minutes: walking a large archive on every status request
+    would be wasteful."""
+
+    def __init__(self, ttl=300):
+        super().__init__(ttl)
+
+    def _scan(self):
+        try:
+            value = archive_usage(load())
+        except Exception:  # a size readout must never break the panel
+            value = None
+        with self.lock:
+            self.value = value
+            self.updated = time.monotonic()
+            self.running = False
+
+
+def archive_usage(config):
+    """{"bytes", "size", "files", "compressed"} for the audio in ARCHIVE_DIR (sidecars are
+    text and negligible; they are not counted as recordings)."""
+    total = files = compressed = 0
+    for path in Path(config["ARCHIVE_DIR"]).rglob("*"):
+        if path.suffix.lower() not in AUDIO_TYPES:
+            continue
+        try:
+            if not path.is_file():
+                continue
+            total += path.stat().st_size
+        except OSError:
+            continue
+        files += 1
+        compressed += path.suffix.lower() == ".opus"
+    size = next((f"{total / scale:.1f} {unit}" for unit, scale in
+                 (("GiB", 1024 ** 3), ("MiB", 1024 ** 2), ("KiB", 1024)) if total >= scale),
+                f"{total} bytes")
+    return {"bytes": total, "size": size, "files": files, "compressed": compressed}
+
+
+ARCHIVE = ArchiveWatch()
+
+
 def status():
     config = load()
     progress = read_progress()
     queue = Path(config["QUEUE_DIR"])
     exts = {"." + e.strip().lstrip(".").lower()
-            for e in config.get("AUDIO_EXTS", "").split(",") if e.strip()}
+            for e in config.get("AUDIO_EXTS", "").split(",") if e.strip()} | {".opus"}
     queued = sum(1 for p in queue.iterdir()
                  if p.suffix.lower() in exts and not set_aside(p.resolve())) if queue.is_dir() else 0
     detected = RECORDER.peek()
@@ -360,7 +422,7 @@ def status():
         con.close()
     root = hub_cache_root()
     models = []
-    for profile in profiles_for("both"):
+    for profile in profiles_for("all"):
         path = cache_path_for(profile, root)
         models.append({"key": profile.key, "model": profile.model_id,
                        "cached": path.exists(),
@@ -385,6 +447,8 @@ def status():
         "counts": counts,
         "models": models,
         "disk": disk,
+        "archive": ARCHIVE.peek(),
+        "compress_days": config.get("ARCHIVE_COMPRESS_DAYS", "").strip(),
         "summaries": {"backend": backend, "ready": ready,
                       "subject": config.get("SESSION_SUBJECT", "")},
         "profile": config.get("WHISPER_MODEL_PROFILE", "fast"),
@@ -536,6 +600,146 @@ def known_note(target, config=None):
     return False
 
 
+def allowed_audio(candidate, config=None):
+    """An archived recording that may be played: a real file inside ARCHIVE_DIR
+    with an audio extension. Anything else is None."""
+    config = load() if config is None else config
+    try:
+        target = Path(candidate).expanduser().resolve()
+        archive = Path(config["ARCHIVE_DIR"]).resolve()
+    except (OSError, RuntimeError, KeyError):
+        return None
+    if archive not in target.parents or target.suffix.lower() not in AUDIO_TYPES:
+        return None
+    return target if target.is_file() else None
+
+
+def recording_notes(config=None):
+    """{note path: archived audio path} for every finished recording, from the
+    completion markers. The front matter of a note names its audio too, but that
+    line goes stale when the archive is moved or the audio is compressed."""
+    config = load() if config is None else config
+    con = open_db()
+    if con is None:
+        return {}
+    try:
+        audios = [row[0] for row in con.execute(
+            "SELECT archived_to FROM seen WHERE archived_to IS NOT NULL")]
+    except sqlite3.OperationalError:
+        return {}
+    finally:
+        con.close()
+    profiles = profiles_for_config(config)
+    profile, comparison = profiles[-1], len(profiles) > 1
+    found = {}
+    for archived in audios:
+        audio = Path(archived)
+        layout = completed_layout(audio, profile, comparison)
+        if layout is None:
+            continue
+        try:
+            note = json.loads(artifact_path(audio, profile, ".complete.json", layout)
+                              .read_text(encoding="utf-8")).get("note")
+        except (OSError, json.JSONDecodeError):
+            continue
+        if note:
+            try:
+                found[str(Path(note).resolve())] = str(audio)
+            except (OSError, RuntimeError):
+                continue
+    return found
+
+
+def front_matter_value(text, key):
+    """One value from a note's front matter, or "" when it has none."""
+    lines = text.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return ""
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        name, _, value = line.partition(":")
+        if name.strip() == key:
+            return value.strip()
+    return ""
+
+
+def note_audio(target, text, config=None):
+    """What a note can play: {"audio": path or None, "sections": [{"title", "audio"}]}.
+
+    A transcript note has one recording. A session note has one per "### time -
+    title" section of its combined transcript, in the order of the session.
+    """
+    config = load() if config is None else config
+    result = {"audio": None, "sections": []}
+    kind = front_matter_value(text, "type")
+    if kind == "transcript":
+        audio = allowed_audio(front_matter_value(text, "audio"), config)
+        if audio is None:  # the archive moved, or the audio was compressed since
+            audio = allowed_audio(recording_notes(config).get(str(target), ""), config)
+        result["audio"] = str(audio) if audio else None
+    elif kind == "session":
+        con = open_db()
+        if con is None:
+            return result
+        try:
+            digests = None
+            for members, note in con.execute(
+                    "SELECT members, note FROM sessions WHERE note IS NOT NULL").fetchall():
+                try:  # compared resolved: the vault may be reached through a symlink
+                    if Path(note).resolve() == target:
+                        digests = json.loads(members)
+                        break
+                except (OSError, RuntimeError, ValueError):
+                    continue
+            if not digests:
+                return result
+            marks = ",".join("?" * len(digests))
+            archived = dict(con.execute(
+                f"SELECT sha256, archived_to FROM seen WHERE sha256 IN ({marks})", digests).fetchall())
+        except (sqlite3.OperationalError, ValueError):
+            return result
+        finally:
+            con.close()
+        titles = {audio: Path(note).stem for note, audio in recording_notes(config).items()}
+        for digest in digests:
+            stored = archived.get(digest) or ""
+            audio = allowed_audio(stored, config)
+            # The title sessions.py gave the section: the note's name, or the
+            # audio's when the recording has no note. Every recording keeps its
+            # place in the list, playable or not, so sections can also be
+            # matched by position.
+            title = titles.get(stored) or Path(stored).name
+            result["sections"].append({"title": title, "audio": str(audio) if audio else None})
+    return result
+
+
+def byte_range(header, size):
+    """(first, last) for a Range header on a file of `size` bytes; None for the
+    whole file; False when the range cannot be satisfied."""
+    if not header:
+        return None
+    unit, _, spec = header.partition("=")
+    if unit.strip().lower() != "bytes" or "," in spec:
+        return None  # several ranges at once: answer with the whole file
+    first, dash, last = spec.strip().partition("-")
+    try:
+        if not dash:
+            return None
+        if first == "":
+            length = int(last)
+            if length <= 0:
+                return False
+            return max(0, size - length), size - 1
+        start = int(first)
+        end = int(last) if last else size - 1
+    except ValueError:
+        return None
+    if start >= size or start < 0 or end < start:
+        return False
+    return start, min(end, size - 1)
+
+
 def iso_date(text):
     """A date as YYYY-MM-DD with its zeros, or ValueError: "2026-12-1" passes
     strptime but matches nothing when compared as text."""
@@ -664,11 +868,13 @@ def job_command(kind, params):
         return script("search.py") + ["--index"], "Refresh the search index"
     if kind == "doctor":
         return script("doctor.py"), "Run the doctor"
+    if kind == "compress":
+        return script("housekeeping.py") + ["--now"], "Compress old recordings"
     if kind == "retry-failed":
         return script("transcribe.py") + ["--forget-failures"], "Retry failed recordings"
     if kind == "model-cache":
         action, profile = params.get("action"), params.get("profile", "both")
-        if action not in ("status", "download", "remove") or profile not in ("fast", "accurate", "both"):
+        if action not in ("status", "download", "remove") or profile not in ("fast", "turbo", "accurate", "both"):
             raise ValueError("unknown model cache action")
         return script("model-cache.py") + [action, profile], f"Model cache: {action} {profile}"
     if kind == "cycle":
@@ -727,6 +933,39 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def send_audio(self, path):
+        """A recording, whole or the byte range the player asked for (seeking)."""
+        size = path.stat().st_size
+        wanted = byte_range(self.headers.get("Range"), size)
+        if wanted is False:
+            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return None
+        first, last = wanted or (0, size - 1)
+        self.send_response(HTTPStatus.PARTIAL_CONTENT if wanted else HTTPStatus.OK)
+        self.send_header("Content-Type", AUDIO_TYPES[path.suffix.lower()])
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(max(0, last - first + 1)))
+        if wanted:
+            self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+        self.send_header("Cache-Control", "private, no-store")
+        self.end_headers()
+        remaining = last - first + 1
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(first)
+                while remaining > 0:
+                    chunk = handle.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the player stopped or jumped elsewhere
+        return None
 
     def send_page(self, html, status=HTTPStatus.OK, cookie=None):
         body = html.encode("utf-8")
@@ -817,7 +1056,15 @@ class Handler(BaseHTTPRequestHandler):
                 if target is None or target.is_dir():
                     return self.send_json({"error": "that file is not a note of this pipeline"},
                                           HTTPStatus.FORBIDDEN)
-                return self.send_json({"path": str(target), "text": target.read_text(encoding="utf-8")})
+                text = target.read_text(encoding="utf-8")
+                return self.send_json({"path": str(target), "text": text,
+                                       **note_audio(target, text)})
+            if url.path == "/api/audio":
+                audio = allowed_audio(params.get("path", [""])[0])
+                if audio is None:
+                    return self.send_json({"error": "that file is not an archived recording"},
+                                          HTTPStatus.FORBIDDEN)
+                return self.send_audio(audio)
             if url.path == "/api/search":
                 return self.send_json(search(params))
             if url.path == "/api/config":

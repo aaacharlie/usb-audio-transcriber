@@ -32,18 +32,34 @@ ACCURATE = ModelProfile(
     pros=("Best supported accuracy-oriented option", "More robust on difficult audio"),
     cons=("Substantially slower on CPU", "Uses about 2.9 GiB of cache"),
 )
-PROFILES = {profile.key: profile for profile in (FAST, ACCURATE)}
+TURBO = ModelProfile(
+    key="turbo",
+    model_id="large-v3-turbo",
+    cache_repo="mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    label="Turbo — Whisper Large v3 Turbo",
+    pros=("Close to the accurate model's quality at several times its speed",
+          "Understands many languages, unlike the English-only fast model"),
+    cons=("Slower than the fast model", "Uses about 1.6 GiB of cache",
+          "Does not translate into English"),
+)
+ALL_PROFILES = (FAST, TURBO, ACCURATE)
+PROFILES = {profile.key: profile for profile in ALL_PROFILES}
+PROFILE_CHOICES = ("fast", "turbo", "accurate", "both")
 
 
 def profiles_for(selection):
-    """Resolve fast, accurate, or both into ordered model profiles."""
+    """Resolve fast, turbo, accurate, or both into ordered model profiles.
+    "both" is the A/B comparison of fast and accurate; "all" names every
+    supported model, for cache housekeeping."""
     normalized = selection.strip().lower()
     if normalized == "both":
         return (FAST, ACCURATE)
+    if normalized == "all":
+        return ALL_PROFILES
     try:
         return (PROFILES[normalized],)
     except KeyError as exc:
-        raise ValueError("model profile must be fast, accurate, or both") from exc
+        raise ValueError("model profile must be fast, turbo, accurate, or both") from exc
 
 
 def profiles_for_config(config):

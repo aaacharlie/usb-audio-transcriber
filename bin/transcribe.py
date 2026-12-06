@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diarize
 import notify
 from llm import backend_from_config, split_windows
-from model_profiles import (ACCURATE, FAST, artifact_path, artifacts_complete,
+from model_profiles import (ALL_PROFILES, artifact_path, artifacts_complete,
                             profiles_for_config, read_failure, set_aside, MAX_ATTEMPTS,
                             failure_path)
 from pipeline_config import load, log, read_progress, sync_directory, write_progress
@@ -29,6 +29,23 @@ DEVICE = CFG.get("WHISPER_DEVICE", "cpu")
 COMPUTE = CFG.get("WHISPER_COMPUTE", "int8")
 LANG = CFG.get("WHISPER_LANG", "en") or None
 TASK = CFG.get("WHISPER_TASK", "transcribe") or "transcribe"
+# Names and terms you say often, given to the model as a hint for every part of
+# a recording so it spells them the way you do.
+VOCABULARY = " ".join(CFG.get("WHISPER_VOCABULARY", "").split())
+
+
+def thread_count(setting, available=None):
+    """Processor threads for transcription: the setting, or every thread when it
+    is empty or not a number. Fewer threads leave the machine responsive."""
+    available = available or os.cpu_count() or 8
+    try:
+        wanted = int(str(setting).strip() or 0)
+    except ValueError:
+        wanted = 0
+    return min(wanted, available) if wanted > 0 else available
+
+
+THREADS = thread_count(CFG.get("WHISPER_THREADS", ""))
 VAD = CFG.get("VAD_ENABLED", "1") == "1"
 VAD_MS = int(CFG.get("VAD_MIN_SILENCE_MS", "1200"))
 BACKEND = backend_from_config(CFG)
@@ -187,6 +204,7 @@ def main():
     QUEUE.mkdir(parents=True, exist_ok=True)
     audio_exts = {"." + entry.strip().lstrip(".").lower()
                   for entry in CFG["AUDIO_EXTS"].split(",") if entry.strip()}
+    audio_exts.add(".opus")  # what housekeeping compresses old recordings to (--redo)
     queued = sorted(
         (path for path in QUEUE.iterdir()
          if (path.is_file() or path.is_symlink()) and path.suffix.lower() in audio_exts),
@@ -219,7 +237,7 @@ def main():
                            current_percent=0)
             log(f"Loading '{profile.model_id}' on {DEVICE}/{COMPUTE} ...")
             model = WhisperModel(profile.model_id, device=DEVICE, compute_type=COMPUTE,
-                                 cpu_threads=os.cpu_count() or 8)
+                                 cpu_threads=THREADS)
             for item in pending:
                 audio = item.resolve()
                 if not audio.exists() or item in failed:
@@ -277,6 +295,8 @@ def transcribe_one(model, audio, profile, comparison, total_work, completed):
                    current_percent=0,
                    eta_seconds=None)
     kwargs = {"language": LANG, "task": TASK, "beam_size": 5}
+    if VOCABULARY:
+        kwargs["hotwords"] = VOCABULARY
     if VAD:
         kwargs.update(vad_filter=True,
                       vad_parameters={"min_silence_duration_ms": VAD_MS})
@@ -428,7 +448,7 @@ def redo(patterns):
             if link.exists() and not link.is_symlink():
                 log(f"  {audio.name}: a different file of that name is in the queue, skipped")
                 continue
-            for profile in {*MODEL_PROFILES, FAST, ACCURATE}:
+            for profile in {*MODEL_PROFILES, *ALL_PROFILES}:
                 for layout in (False, True):
                     artifact_path(audio, profile, ".complete.json", layout).unlink(missing_ok=True)
             failure_path(audio).unlink(missing_ok=True)

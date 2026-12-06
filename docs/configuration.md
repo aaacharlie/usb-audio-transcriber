@@ -37,6 +37,7 @@ expansion and requires the four settings to name distinct locations.
 | `AUDIO_EXTS` | `mp3,wav,m4a` | Comma-separated extensions, without leading dots |
 | `RECORDER_DIR` | `RECORD` | Directory name that must directly contain a candidate recording |
 | `PURGE_DEVICE` | `0` | Set to `1` to remove a source from the recorder after verified import. Only removable drives are purged (a USB recorder or stick, or an SD card in the computer's card slot); a fixed disk, a network share, or a symlink mounted under the same folders is imported but never purged |
+| `ARCHIVE_COMPRESS_DAYS` | empty | Transcribed recordings older than this many days are converted to Opus at speech quality and the original removed; empty keeps every recording as imported. See [usage](usage.md#keep-the-archive-small) |
 | `WATCH_DIRS` | empty | Colon-separated extra folders scanned recursively for audio; sources found here are never deleted |
 
 Keep `PURGE_DEVICE=0` unless device cleanup is intentional. A matching file is still deduplicated by content rather than name.
@@ -47,7 +48,9 @@ Keep `PURGE_DEVICE=0` unless device cleanup is intentional. A matching file is s
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `WHISPER_MODEL_PROFILE` | `fast` | `fast`, `accurate`, or `both` |
+| `WHISPER_MODEL_PROFILE` | `fast` | `fast`, `turbo`, `accurate`, or `both`; see [model profiles](model-profiles.md) |
+| `WHISPER_VOCABULARY` | empty | Names and terms you say often, separated by commas, given to the model as a spelling hint |
+| `WHISPER_THREADS` | empty | Processor threads for transcription; empty uses all of them, a smaller number keeps the machine responsive |
 | `WHISPER_MODEL` | `distil-large-v3` | Legacy/custom model ID, used only if the profile setting is empty |
 | `WHISPER_DEVICE` | `cpu` | faster-whisper device, such as `cpu` or `cuda` |
 | `WHISPER_COMPUTE` | `int8` | CTranslate2 compute type supported by the selected device |
