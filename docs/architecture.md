@@ -38,6 +38,7 @@ bin/ingest.py -- SHA-256 deduplication and verified copy
 | `bin/transcribe.py` | Load configured faster-whisper model profiles, transcribe queued recordings, optionally summarize, and write notes |
 | `bin/sessions.py` | Group completed recordings into sessions by time gap, write session notes with wikilinks and a combined transcript, and optionally summarize the session |
 | `bin/search.py` | Full-text search over every transcript segment; keeps an FTS5 index in the state database fresh from the JSON sidecars |
+| `bin/housekeeping.py` | Compress archived recordings older than `ARCHIVE_COMPRESS_DAYS` to Opus, a little each hour: verify the copy's length, move the sidecars to the new name, update the state database, then remove the original |
 | `bin/panel.py`, `panel/index.html` | The control panel: a token-protected local web app whose every action runs one of the scripts above; `usb-audio-transcriber-panel.service` keeps it running and `share/` holds the app-menu entry and icon |
 | `bin/llm.py` | Shared OpenRouter client and text windowing used by per-file and session summaries |
 | `bin/diarize.py` | Optional pyannote speaker labelling: decode with ffmpeg, diarize, assign the best-overlapping speaker to each segment |
@@ -71,3 +72,4 @@ bin/ingest.py -- SHA-256 deduplication and verified copy
 4. Transcript artifacts next to the archived audio and Markdown notes in `VAULT_DIR` remain until the user removes them.
 5. Session notes in `VAULT_DIR` are written once per session. The only automatic rewrite adds a summary whose first attempt failed (a few retries over the following hours); `sessions.py retry` fills in a missing summary in place and `sessions.py rebuild --date` regenerates a day on request.
 6. Downloaded model weights remain in the Hugging Face cache until removed with `model-cache.py` or another cache-management tool.
+7. With `ARCHIVE_COMPRESS_DAYS` set, an archived recording past that age is replaced by a much smaller Opus copy once it has been transcribed. This is the only step that removes archived audio, and it does so only after the copy exists, has the same length, and is flushed to disk.

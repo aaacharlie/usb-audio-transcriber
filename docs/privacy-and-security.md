@@ -30,6 +30,8 @@ Treat transcripts as potentially sensitive. Before enabling summarization, verif
 
 ## Source deletion
 
+Archived audio is otherwise never removed, with one exception you turn on yourself: with `ARCHIVE_COMPRESS_DAYS` set, an old recording is replaced by a smaller Opus copy, and the original is deleted only after that copy exists, has the same length, and is flushed to disk. The panel plays archived audio to a holder of its private link only, and serves nothing outside the archive folder.
+
 Purging applies only to removable drives (what the kernel reports as removable, which is how a USB recorder shows up, plus an SD card in a built-in card slot); a backup disk or a network share mounted under `/media`, `/run/media`, or `/mnt` keeps every file. `PURGE_DEVICE=0` is the safe default. With `PURGE_DEVICE=1`, a newly imported
 source is removed only after a checksum-verified archive copy has been created.
 A duplicate source is removed only when the archive path recorded in SQLite

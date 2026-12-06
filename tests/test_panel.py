@@ -295,7 +295,7 @@ class PanelServerTests(unittest.TestCase):
         self.assertEqual(data["summaries"]["backend"], "openrouter")
         self.assertTrue(data["summaries"]["ready"])
         self.assertEqual(data["vault"], str(self.fx.vault))
-        self.assertEqual(len(data["models"]), 2)
+        self.assertEqual([model["key"] for model in data["models"]], ["fast", "turbo", "accurate"])
         self.assertIn("detected", data)
 
     def test_recorder_count_is_refreshed_in_the_background(self):
@@ -424,6 +424,92 @@ class PanelServerTests(unittest.TestCase):
         status, body, _ = self.request("/api/status")
         self.assertEqual(json.loads(body)["queued"], 0, "set aside is not waiting")
 
+    def audio_fixture(self):
+        """A finished recording with a transcript note and a session note naming it."""
+        audio, note = self.fx.add_recording()
+        audio.write_bytes(bytes(range(256)) * 40)
+        note.write_text(f"---\ntype: transcript\naudio: {audio}\n---\n\n**[0:00:05]** Hello.\n",
+                        encoding="utf-8")
+        session = self.fx.vault / "2026-09-05 0930 session.md"
+        session.write_text("---\ntype: session\n---\n\n### 09:30 - 2026-09-05 0930 transcript\n\n"
+                           "**[0:00:05]** Hello.\n", encoding="utf-8")
+        with closing(sqlite3.connect(self.fx.state)) as con:
+            con.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?,?)",
+                        ("s1", "2026-09-05T09:30:00", "2026-09-05T09:31:00", json.dumps(["d1", "gone"]),
+                         str(session), 0, "2026-09-05T09:32:00"))
+            con.commit()
+        return audio, note, session
+
+    def get_note(self, path):
+        status, body, _ = self.request("/api/note?path=" + urllib.parse.quote(str(path)))
+        self.assertEqual(status, 200, body)
+        return json.loads(body)
+
+    def test_a_note_says_which_recording_its_lines_can_play(self):
+        audio, note, session = self.audio_fixture()
+        self.assertEqual(self.get_note(note)["audio"], str(audio))
+        reply = self.get_note(session)
+        self.assertIsNone(reply["audio"])
+        self.assertEqual(reply["sections"], [
+            {"title": "2026-09-05 0930 transcript", "audio": str(audio)},
+            {"title": "", "audio": None}], "one entry per recording of the session, in order")
+
+    def test_a_stale_audio_line_falls_back_to_the_completion_marker(self):
+        audio, note, _session = self.audio_fixture()
+        note.write_text("---\ntype: transcript\naudio: /old/place/rec1.wav\n---\n", encoding="utf-8")
+        self.assertEqual(self.get_note(note)["audio"], str(audio))
+        note.write_text("---\ntype: transcript\naudio: /etc/passwd\n---\n", encoding="utf-8")
+        self.assertEqual(self.get_note(note)["audio"], str(audio), "never a path outside the archive")
+
+    def test_audio_is_served_whole_and_in_ranges_for_seeking(self):
+        audio, _note, _session = self.audio_fixture()
+        data = audio.read_bytes()
+        url = "/api/audio?path=" + urllib.parse.quote(str(audio))
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{url}",
+                                     headers={"X-Panel-Token": self.token})
+        with urllib.request.urlopen(req, timeout=10) as reply:
+            self.assertEqual((reply.status, reply.headers["Content-Type"], reply.headers["Accept-Ranges"]),
+                             (200, "audio/wav", "bytes"))
+            self.assertEqual(reply.read(), data)
+        for header, expected, content_range in (
+                ("bytes=100-199", data[100:200], f"bytes 100-199/{len(data)}"),
+                ("bytes=10000-", data[10000:], f"bytes 10000-{len(data) - 1}/{len(data)}"),
+                ("bytes=-50", data[-50:], f"bytes {len(data) - 50}-{len(data) - 1}/{len(data)}")):
+            req = urllib.request.Request(f"http://127.0.0.1:{self.port}{url}",
+                                         headers={"X-Panel-Token": self.token, "Range": header})
+            with urllib.request.urlopen(req, timeout=10) as reply:
+                self.assertEqual(reply.status, 206, header)
+                self.assertEqual(reply.headers["Content-Range"], content_range)
+                self.assertEqual(reply.read(), expected, header)
+        status, _body, headers = self.request(url, extra={"Range": f"bytes={len(data) + 5}-"})
+        self.assertEqual((status, headers["Content-Range"]), (416, f"bytes */{len(data)}"))
+
+    def test_only_archived_recordings_can_be_fetched_as_audio(self):
+        audio, note, _session = self.audio_fixture()
+        outside = self.fx.root / "elsewhere.wav"
+        outside.write_bytes(b"x" * 100)
+        sneaky = self.fx.archive / "link.wav"
+        sneaky.symlink_to(self.fx.config_path)
+        for path in (self.fx.config_path, note, outside, sneaky, self.fx.archive,
+                     f"{self.fx.archive}/../config.env", self.fx.archive / "missing.wav",
+                     self.fx.archive / f"{audio.name}.json"):
+            status, _body, _ = self.request("/api/audio?path=" + urllib.parse.quote(str(path)))
+            self.assertEqual(status, 403, str(path))
+        status, _body, _ = self.request("/api/audio?path=" + urllib.parse.quote(str(audio)), token=False)
+        self.assertEqual(status, 401)
+
+    def test_the_archive_is_measured_by_its_audio(self):
+        audio, _note, _session = self.audio_fixture()
+        (self.fx.archive / "old.opus").write_bytes(b"o" * 2048)
+        usage = self.panel.archive_usage(pipeline_config.load(self.fx.config_path))
+        self.assertEqual((usage["files"], usage["compressed"]), (2, 1), "sidecars are not recordings")
+        self.assertEqual(usage["bytes"], audio.stat().st_size + 2048)
+        self.assertEqual(usage["size"], "12.0 KiB")
+        command, label = self.panel.job_command("compress", {})
+        self.assertEqual(command[-2:], [str(self.fx.bin / "housekeeping.py"), "--now"])
+        status, body, _ = self.request("/api/status")
+        self.assertIn("archive", json.loads(body))
+
     def test_search_uses_the_search_script(self):
         status, body, _ = self.request("/api/search?q=roof+leak&since=2026-09-01")
         self.assertEqual(status, 200)
@@ -483,6 +569,22 @@ class PanelServerTests(unittest.TestCase):
         with mock.patch.object(self.panel.setup_module, "find_vaults", return_value=[Path("/home/me/Notes")]):
             status, body, _ = self.request("/api/vaults")
         self.assertEqual(json.loads(body), ["/home/me/Notes"])
+
+
+class ByteRangeTests(unittest.TestCase):
+    def test_ranges_a_player_sends(self):
+        byte_range = load_panel().byte_range
+        self.assertIsNone(byte_range(None, 1000))
+        self.assertEqual(byte_range("bytes=0-", 1000), (0, 999))
+        self.assertEqual(byte_range("bytes=200-299", 1000), (200, 299))
+        self.assertEqual(byte_range("bytes=900-5000", 1000), (900, 999), "clipped to the file")
+        self.assertEqual(byte_range("bytes=-100", 1000), (900, 999))
+        self.assertEqual(byte_range("bytes=-5000", 1000), (0, 999))
+        self.assertIs(byte_range("bytes=1000-", 1000), False)
+        self.assertIs(byte_range("bytes=500-400", 1000), False)
+        self.assertIs(byte_range("bytes=-0", 1000), False)
+        for odd in ("bytes=a-b", "items=0-5", "bytes=0-5,10-15", "bytes=5"):
+            self.assertIsNone(byte_range(odd, 1000), odd)
 
 
 class HelperTests(unittest.TestCase):

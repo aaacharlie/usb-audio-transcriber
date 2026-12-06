@@ -29,7 +29,7 @@ def profile_artifacts(output_dir, audio, profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("audio", type=Path)
-    parser.add_argument("--profile", choices=("fast", "accurate", "both"), default="both")
+    parser.add_argument("--profile", choices=("fast", "turbo", "accurate", "both", "all"), default="both")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--compute-type", default="int8")

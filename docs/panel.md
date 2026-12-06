@@ -22,6 +22,8 @@ Every button that starts something shows its result right where you pressed it: 
 - **Search.** The same search as `search.py`, with date and speaker filters. Click a result to read the note.
 - **Settings.** Every setting from `config.env` as a form, grouped and explained: notes folder, recorder folder, watched folders, model, language, translate, summary backend and its command or model, subject, session gap, backfill guard, speaker labels, desktop behaviour, and the panel's own address. Secrets show as saved or not set and are never displayed. "Find my Obsidian vault" fills the notes folder from the vaults Obsidian knows about. Save runs the doctor's checks first and refuses invalid values, so the file cannot be broken from the panel. Changes apply on the next cycle.
 - **Tools.** Run the doctor, refresh the search index, download or remove Whisper models, rebuild a day's sessions, and read the log. The doctor's report appears in the Activity box directly under the buttons, `OK`, `WARN`, and `FAIL` lines included.
+- **Playing a recording.** In any note opened inside the panel, the time at the start of a transcript line is a link: click it and the recording plays from that moment, in a player at the top of the note. A session note plays the right recording for each of its sections. The desktop window needs GStreamer for this (`sudo apt install libgtk-4-media-gstreamer gstreamer1.0-plugins-good`); the web page needs nothing. Audio is served only to a holder of the panel's private link, and only from the archive folder.
+- **Disk use.** Home shows how much space the archived audio takes. Tools has **Compress old recordings**, which runs the housekeeping described in [usage](usage.md#keep-the-archive-small) right away.
 
 ## Terminal equivalents
 
@@ -36,6 +38,8 @@ Every button that starts something shows its result right where you pressed it: 
 | Save settings | edit `config.env`, then `bin/doctor.py` |
 | Find the Obsidian vault | `bin/setup.py` |
 | Doctor, index, models, rebuild | `bin/doctor.py`, `bin/search.py --index`, `bin/model-cache.py`, `bin/sessions.py rebuild --date DATE` |
+| Compress old recordings | `bin/housekeeping.py --now` |
+| Retry failed recordings | `bin/transcribe.py --forget-failures` |
 
 ## Security
 

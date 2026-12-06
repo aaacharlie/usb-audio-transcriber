@@ -49,7 +49,7 @@ Prefer to read the code first? Clone the repository and run `./install.sh`; see 
 - **Runs headless.** No desktop? Put it on a Raspberry Pi or a home server and let the notes land in a synced folder.
 - **Search everything from the terminal.** `search.py roof leak` finds every matching moment across all your recordings, newest first, with the timestamp and speaker.
 - **A control panel.** A real desktop window (GTK 4) from your app menu, and a web page for your phone if you like, with the pipeline's state, sessions with a Summarize button, search, and every setting as a form. Everything in it is also a terminal command.
-- **Pick your speed.** `fast` transcribed a 58-minute recording in about 17 minutes on a plain CPU. `accurate` is there for hard audio, and `both` gives you an A/B comparison from the same file.
+- **Pick your speed.** `fast` transcribed a 58-minute recording in about 17 minutes on a plain CPU. `turbo` trades some of that speed for accuracy close to the best, `accurate` is there for hard audio, and `both` gives you an A/B comparison from the same file.
 
 Good fits: lectures and classes, meetings and site visits, interviews, long phone calls on speaker, and voice memos you would otherwise never listen to again.
 
@@ -229,7 +229,10 @@ It checks configuration, required commands and Python packages, writable output 
 - `VAULT_DIR`: where Markdown notes go; the wizard points it at a folder inside your Obsidian vault.
 - `WATCH_DIRS`: extra folders to scan, colon-separated, for synced phone memos or shares.
 - `RECORDER_DIR` and `AUDIO_EXTS`: the folder name and file types your recorder uses.
-- `WHISPER_MODEL_PROFILE`: `fast`, `accurate`, or `both`.
+- `WHISPER_MODEL_PROFILE`: `fast`, `turbo`, `accurate`, or `both`.
+- `WHISPER_VOCABULARY`: names and terms you say often, so they are spelled your way.
+- `WHISPER_THREADS`: cap the processor threads transcription uses.
+- `ARCHIVE_COMPRESS_DAYS`: shrink recordings older than this many days so the archive does not fill the disk.
 - `SUMMARY_BACKEND` and its companions: optional AI summaries through a subscription command-line tool, a local Ollama model, or OpenRouter; `SESSION_SUBJECT` tells the model the topic.
 - `SESSION_GAP_MIN`: how long a silence has to be before a new session starts (20 minutes).
 - `DIARIZATION` and `HF_TOKEN`: optional speaker labels.
@@ -242,6 +245,7 @@ It checks configuration, required commands and Python packages, writable output 
 | Profile | Model | Pros | Cons |
 | --- | --- | --- | --- |
 | `fast` | `distil-large-v3` | Fastest supported option; lower disk, RAM, and CPU cost | Can be less reliable on distant, overlapping, or otherwise difficult speech |
+| `turbo` | `large-v3-turbo` | Close to `accurate` in quality at several times its speed; many languages | Slower than `fast`; about 1.6 GiB of disk cache; does not translate |
 | `accurate` | `large-v3` | Best accuracy-oriented option; more robust on difficult audio | Substantially slower on CPU; about 2.9 GiB of disk cache |
 | `both` | both models | Produces a direct A/B comparison from the same recording | Takes the combined runtime and disk space of both models |
 

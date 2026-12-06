@@ -51,6 +51,7 @@ SCRIPTS = {
     "app": "app.py",
     "panel": "panel.py",
     "doctor": "doctor.py",
+    "housekeeping": "housekeeping.py",
     "setup": "setup.py",
     "sessions": "sessions.py",
     "search": "search.py",

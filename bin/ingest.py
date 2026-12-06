@@ -128,6 +128,18 @@ def already_done(con, src, purging):
     return bool(row[0]) or bool(row[1] and set_aside(Path(row[1])))
 
 
+def compressed_copy(con, digest, archived):
+    """Whether the archived file is the compressed copy housekeeping made of
+    this recording. Its checksum differs from the source's by design; it was
+    checked against the original when it was made."""
+    try:
+        row = con.execute("SELECT compressed FROM housekeeping WHERE sha256=? AND "
+                          "outcome='compressed'", (digest,)).fetchone()
+    except sqlite3.OperationalError:  # no housekeeping has ever run
+        return False
+    return bool(row and row[0] == str(archived))
+
+
 def remember_source(con, src, mark, digest):
     """Record a hashed source file, if it did not change while it was read."""
     if mark is None or fingerprint(src) != mark:
@@ -416,7 +428,8 @@ def main():
                     archived = Path(seen[0]) if seen[0] else None
                     try:
                         verified = archived is not None and archived.is_file() \
-                            and sha256(archived) == digest
+                            and (compressed_copy(con, digest, archived)
+                                 or sha256(archived) == digest)
                     except OSError:
                         verified = False
                     if verified and not queue_ready:
@@ -490,7 +503,7 @@ def main():
         # cycle: counting it would open the progress window every minute.
         queued = sum(1 for path in QUEUE.iterdir()
                      if (path.is_file() or path.is_symlink())
-                     and path.suffix.lstrip(".").lower() in EXTS
+                     and path.suffix.lstrip(".").lower() in EXTS | {"opus"}
                      and not set_aside(path.resolve()))
         log(f"Imported {imported} new file(s).")
         write_progress(active=bool(queued), phase="Queued for transcription",

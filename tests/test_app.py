@@ -87,6 +87,33 @@ class NoteParsingTests(unittest.TestCase):
         self.assertNotEqual(marks(summarized)[1], marks(idle)[1])
         self.assertEqual(marks({}), ((None, None, False), (None, None)))
 
+    def test_a_transcript_time_becomes_seconds_to_play_from(self):
+        self.assertEqual(self.app.stamp_seconds("[0:01:23] Speaker 1:"), (83, 9))
+        self.assertEqual(self.app.stamp_seconds("[2:00:05]"), (7205, 9))
+        self.assertEqual(self.app.stamp_seconds("[12:34:56]"), (45296, 10))
+        for text in ("Speaker 1: [0:01:23]", "[1:2:3]", "[roof]", ""):
+            self.assertIsNone(self.app.stamp_seconds(text), text)
+
+    def test_a_session_section_finds_its_recording_by_title_then_by_position(self):
+        sections = [{"title": "2026-09-05 0900 transcript", "audio": "/a/one.wav"},
+                    {"title": "x.wav", "audio": None},
+                    {"title": "2026-09-05 0910 transcript 1", "audio": "/a/three.wav"}]
+        find = self.app.section_audio
+        self.assertEqual(find("09:00 - 2026-09-05 0900 transcript", sections, 0), ("/a/one.wav", True))
+        self.assertEqual(find("09:05 - x.wav", sections, 1), (None, True), "no audio to play")
+        # Transcribed again since the session note was written: the note still shows the old name.
+        self.assertEqual(find("09:10 - 2026-09-05 0910 transcript", sections, 2), ("/a/three.wav", True))
+        self.assertEqual(find("Overview", sections, 0), (None, False), "an ordinary heading changes nothing")
+        self.assertEqual(find("09:00 - anything", [], 0), (None, False))
+
+    def test_the_archive_line_says_size_count_and_policy(self):
+        text = self.app.archive_text
+        self.assertEqual(text({}), "measuring…")
+        usage = {"size": "12.3 GiB", "files": 480, "compressed": 0}
+        self.assertEqual(text({"archive": usage}), "12.3 GiB in 480 files")
+        self.assertEqual(text({"archive": {**usage, "compressed": 300}, "compress_days": "30"}),
+                         "12.3 GiB in 480 files (300 compressed), compressed after 30 days")
+
     def test_only_edited_settings_are_saved(self):
         loaded = {"SESSION_SUBJECT": "old subject", "FILE_SUMMARY": "1", "PURGE_DEVICE": "0"}
         edited = {**loaded, "FILE_SUMMARY": "0"}

@@ -34,4 +34,7 @@ fi
   "$PYTHON" "$BIN/transcribe.py"
   "$PYTHON" "$BIN/sessions.py"
   "$PYTHON" "$BIN/search.py" --index
+  # Compresses old recordings when ARCHIVE_COMPRESS_DAYS is set; a failure
+  # here must never fail a cycle that already did its work.
+  "$PYTHON" "$BIN/housekeeping.py" || echo "housekeeping failed (exit $?)"
 } 2>&1 | tee -a "$LOG"

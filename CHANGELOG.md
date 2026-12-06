@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-06
+
+Five features for daily use, and one more fix found while testing them.
+
+### Added
+
+- **A third model, `turbo`** (`WHISPER_MODEL_PROFILE="turbo"`, Whisper large-v3-turbo): close to `accurate` in quality at several times its speed, understands many languages, about 1.5 GiB. It appears in Settings, on Home, in the model cache tool (`model-cache.py ... turbo`, and `all` for every model) and in the benchmark. `both` still compares `fast` with `accurate`. The doctor warns that it does not translate.
+- **Your own vocabulary** (`WHISPER_VOCABULARY`): names and terms you say often, separated by commas, given to the model as a hint for every part of a recording so it spells them your way.
+- **A cap on processor use** (`WHISPER_THREADS`): the number of threads transcription may use. Empty still means all of them.
+- **Play a recording from a transcript line.** In a note opened in the control panel, the time at the start of each line is a link that plays the recording from that moment; a session note plays the right recording for each section. Works in the desktop window (GStreamer) and on the web page, including from a phone. The panel serves audio with seeking, to a holder of the private link only, and only from the archive.
+- **Archive housekeeping** (`ARCHIVE_COMPRESS_DAYS`, `bin/housekeeping.py`): transcribed recordings older than the set age are converted to Opus at speech quality (a WAV shrinks to a few percent of its size) and the original removed, a little each hour, or at once with **Compress old recordings** on the Tools page. Transcript files follow the audio to its new name, the note's `audio:` line is updated, and search, session notes, playback, and `--redo` keep working. The original goes only after the copy exists, has the same length, and is flushed to disk; an interrupted run is finished by the next. Home shows the archive's size. Off unless an age is set.
+
+### Fixed
+
+- **Removing a model freed almost no disk space on a current installation.** Recent versions of the Hugging Face library keep large model files in a store shared by all models, and `model-cache.py remove` (the Remove button) deleted only the model's own folder of links. The library is now asked to delete the model, which removes the shared files too.
+
 ## [1.2.0] - 2026-12-06
 
 A review after three months without changes: a dependency released in the meantime broke every new installation, and several things that only show up in daily use are fixed.
