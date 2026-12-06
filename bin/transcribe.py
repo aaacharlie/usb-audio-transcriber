@@ -155,6 +155,13 @@ def write_note(audio, segments, duration, summary_md, profile, comparison=False,
     return note
 
 
+class RecordingFailed(Exception):
+    """This recording could not be decoded or transcribed. Only that counts
+    against a recording: a notes folder that is unreachable or a full disk is
+    the machine's problem, fails the cycle as before, and is tried again a
+    minute later without setting any recording aside."""
+
+
 def record_failure(audio, exc):
     """Count a failed attempt at one recording next to its audio; returns the count."""
     attempts = (read_failure(audio) or {}).get("attempts", 0) + 1
@@ -225,7 +232,8 @@ def main():
                 try:
                     note = transcribe_one(model, audio, profile, comparison,
                                           total_work, completed)
-                except Exception as exc:  # one unreadable recording must not stop the rest
+                except RecordingFailed as wrapped:  # one unreadable recording must not stop the rest
+                    exc = wrapped.__cause__ or wrapped
                     failed[item] = attempts = record_failure(audio, exc)
                     log(f"  !! {audio.name} failed ({type(exc).__name__}: {exc}); "
                         f"attempt {attempts}")
@@ -272,9 +280,20 @@ def transcribe_one(model, audio, profile, comparison, total_work, completed):
     if VAD:
         kwargs.update(vad_filter=True,
                       vad_parameters={"min_silence_duration_ms": VAD_MS})
-    segment_iter, info = model.transcribe(str(audio), **kwargs)
     segments, last_update = [], 0.0
-    for segment in segment_iter:
+    try:
+        # Decoding is lazy: a damaged file can fail here or at any segment.
+        segment_iter, info = model.transcribe(str(audio), **kwargs)
+        iterator = iter(segment_iter)
+    except Exception as exc:
+        raise RecordingFailed(str(exc)) from exc
+    while True:
+        try:
+            segment = next(iterator)
+        except StopIteration:
+            break
+        except Exception as exc:
+            raise RecordingFailed(str(exc)) from exc
         segments.append({"start": segment.start, "end": segment.end,
                          "text": segment.text})
         now = time.time()
@@ -416,6 +435,8 @@ def redo(patterns):
             con.execute("UPDATE seen SET transcribed=0 WHERE archived_to=?", (archived,))
             con.commit()
             QUEUE.mkdir(parents=True, exist_ok=True)
+            if link.is_symlink() and not link.exists():
+                link.unlink()  # a dangling entry left by a moved archive
             if not link.is_symlink():
                 os.symlink(audio, link)
             queued += 1

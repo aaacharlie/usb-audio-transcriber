@@ -149,6 +149,37 @@ class OneBadRecordingTests(unittest.TestCase):
         self.assertFalse(record.exists(), "the failure record goes once the recording succeeds")
         self.assertEqual(list(bench.queue.iterdir()), [])
 
+    def test_an_unreachable_notes_folder_fails_the_cycle_and_sets_nothing_aside(self):
+        # A vault on a network share that is down for five minutes must not cost a day.
+        bench = Transcriber(self.root, ["a.wav", "b.wav"])
+        blocked = self.root / "vault"
+        blocked.write_text("a file where the folder should be", encoding="utf-8")
+
+        for _ in range(4):
+            with self.assertRaises(OSError):
+                bench.cycle()
+
+        for name in ("a.wav", "b.wav"):
+            self.assertIsNone(model_profiles.read_failure(bench.archive / name))
+        blocked.unlink()
+        code, sent = bench.cycle()
+        self.assertEqual((code, sent), (0, ["Transcripts ready"]))
+        self.assertEqual(bench.transcribed(), {"a.wav": 1, "b.wav": 1})
+
+    def test_a_recording_that_breaks_partway_through_counts_as_its_own_failure(self):
+        class BreaksLater(PickyModel):
+            def transcribe(self, path, **kwargs):
+                def segments():
+                    yield FakeSegment()
+                    raise RuntimeError("decoder gave up at 00:41")
+                return segments(), types.SimpleNamespace(duration=60)
+
+        bench = Transcriber(self.root, ["a.wav"])
+        code, sent = bench.cycle(model=BreaksLater)
+        self.assertEqual(code, 0)
+        self.assertIn("decoder gave up", model_profiles.read_failure(bench.archive / "a.wav")["error"])
+        self.assertEqual(list(bench.vault.glob("*.md")) if bench.vault.exists() else [], [])
+
     def test_an_empty_queue_does_not_load_the_transcription_library(self):
         bench = Transcriber(self.root, [])
         self.assertEqual(bench.cycle(model=None), (0, []))
@@ -330,6 +361,16 @@ class SessionBacklogTests(unittest.TestCase):
             self.assertEqual(len(written), 1)
             self.assertIn("recordings: 2", written[0].read_text(encoding="utf-8"))
 
+    def test_a_recording_that_is_neither_done_nor_queued_holds_only_its_own_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory))
+            fixture.recording(at(10, 0), 30)
+            fixture.recording(at(13, 0), 5, complete=False, queued=False)  # lost from the queue
+            module = load_sessions(fixture.config)
+            written = fixture.run(module)
+            self.assertEqual(len(written), 1, "the morning session is not held back by it")
+            self.assertIn("recordings: 1", written[0].read_text(encoding="utf-8"))
+
     def test_rebuilding_an_old_day_writes_the_summary_again(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Fixture(Path(directory), SUMMARY_BACKEND="openrouter",
@@ -396,6 +437,37 @@ class SummaryRetryTests(unittest.TestCase):
         self.assertIn("Back online.", note.read_text(encoding="utf-8"))
         self.assertEqual([call.args[0] for call in self.fixture.notifications],
                          ["Session summary added"])
+
+    def test_what_was_typed_into_the_note_meanwhile_survives_the_retry(self):
+        with mock.patch.object(self.module, "call_llm", side_effect=OSError("no\nnetwork")):
+            note = self.fixture.run(self.module)[0]
+        text = note.read_text(encoding="utf-8")
+        self.assertEqual(sum(line.startswith(self.module.FAILED_MARK) for line in text.split("\n")), 1,
+                         "the failure is reported on one line, whatever the error text")
+        note.write_text(text.replace("## Recordings", "My own remark, typed in Obsidian.\n\n## Recordings"),
+                        encoding="utf-8")
+        self.age_last_attempt(6)
+        with mock.patch.object(self.module, "call_llm", return_value="Back online."):
+            self.fixture.run(self.module)
+        text = note.read_text(encoding="utf-8")
+        self.assertIn("Back online.", text)
+        self.assertIn("My own remark, typed in Obsidian.", text)
+        self.assertNotIn("AI summary failed", text)
+        self.assertIn("summary_model: openrouter:", text)
+        self.assertNotIn("summary_model: none", text)
+
+    def test_a_note_whose_failure_line_was_removed_is_left_alone_for_good(self):
+        with mock.patch.object(self.module, "call_llm", side_effect=OSError("offline")):
+            note = self.fixture.run(self.module)[0]
+        mine = "# My rewrite of this note\n"
+        note.write_text(mine, encoding="utf-8")
+        self.age_last_attempt(6)
+        with mock.patch.object(self.module, "call_llm", return_value="Unwanted.") as llm:
+            self.fixture.run(self.module)
+            self.age_last_attempt(60 * 24)
+            self.fixture.run(self.module)
+        llm.assert_not_called()
+        self.assertEqual(note.read_text(encoding="utf-8"), mine)
 
     def test_it_gives_up_after_the_limit(self):
         with mock.patch.object(self.module, "call_llm", side_effect=OSError("down")) as llm:

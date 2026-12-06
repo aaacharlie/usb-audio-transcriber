@@ -70,6 +70,7 @@ def transcript_profile():
     return PROFILES[-1]
 
 
+FAILED_MARK = "> AI summary failed ("
 # A summary that failed (the machine was offline, the service was busy) is tried
 # again by later cycles: 5 minutes after the failure, then 15, 45, and 135, at
 # most RETRY_LIMIT attempts in all. `sessions.py retry` remains for the rest.
@@ -127,7 +128,8 @@ def load_recordings(con, digests=None, exclude=()):
         except OSError:
             continue
         record = {"digest": digest, "audio": audio, "note": None, "segments": [],
-                  "duration": 0.0, "status": "pending", "complete": False}
+                  "duration": 0.0, "status": "pending", "complete": False,
+                  "queued": (QUEUE / audio.name).is_symlink() or (QUEUE / audio.name).exists()}
         layout = completed_layout(audio, profile, COMPARISON)
         if layout is not None:
             try:
@@ -163,10 +165,12 @@ def group_sessions(recordings, gap=None):
     gap = GAP if gap is None else gap
     sessions, current, current_end = [], [], None
     for record in recordings:
-        # A recording still waiting to be transcribed has no known length, so its
-        # start is unknown: it stays with the group before it, which then waits.
-        # Once it is transcribed its real start decides.
-        if current and record.get("complete", True) and record["start"] - current_end > gap:
+        # A recording still in the queue has no known length yet, so its start
+        # is unknown: it stays with the group before it, which then waits. Once
+        # it is transcribed its real start decides. (One that is neither done
+        # nor queued will not finish by itself and holds only its own group.)
+        waiting = not record.get("complete", True) and record.get("queued", False)
+        if current and not waiting and record["start"] - current_end > gap:
             sessions.append(current)
             current, current_end = [], None
         current.append(record)
@@ -283,7 +287,7 @@ def render_note(members, summary_md, summary_status, ident):
     if summary_status == "ok":
         lines += [summary_md, ""]
     elif summary_status == "failed":
-        lines += [f"> AI summary failed ({summary_md}). It is tried again automatically "
+        lines += [f"{FAILED_MARK}{' '.join(str(summary_md).split())}). It is tried again automatically "
                   "over the next few hours; after that, run `sessions.py retry` (or "
                   "Summarize in the panel) once the problem is fixed.", ""]
     elif summary_status == "disabled":
@@ -419,7 +423,12 @@ def auto(con, force=False):
 
 
 def retry_due(con, now=None):
-    """Try again the summaries that failed, once their wait is over (see RETRY_LIMIT)."""
+    """Try again the summaries that failed, once their wait is over (see RETRY_LIMIT).
+
+    The note is not rewritten: the summary takes the place of the one line that
+    reported the failure, so anything typed into the note meanwhile stays. A note
+    whose failure line is gone was edited by its owner and is left alone for good.
+    """
     if not SUMMARIZE:
         return []
     now = now or datetime.now()
@@ -429,22 +438,47 @@ def retry_due(con, now=None):
         (RETRY_LIMIT,)).fetchall()
     summarized = []
     for ident, members_json, note, attempts, tried_at in rows:
+        attempts = attempts or 1
         try:
             waited = now - datetime.fromisoformat(tried_at)
         except (TypeError, ValueError):
             continue
-        if waited < RETRY_FIRST_WAIT * 3 ** max(0, (attempts or 1) - 1):
+        if waited < RETRY_FIRST_WAIT * 3 ** (attempts - 1):
+            continue
+        note = Path(note)
+        try:
+            lines = note.read_text(encoding="utf-8").split("\n")
+        except (OSError, UnicodeDecodeError):
+            lines = []
+        marks = [index for index, line in enumerate(lines) if line.startswith(FAILED_MARK)]
+        if len(marks) != 1:
+            con.execute("UPDATE sessions SET summary_attempts=? WHERE id=?", (RETRY_LIMIT, ident))
+            con.commit()
             continue
         digests = set(json.loads(members_json))
         members = load_recordings(con, digests)
         if len(members) != len(digests) or not all(m["complete"] for m in members):
             continue
-        log(f"  trying the summary of {Path(note).name} again (attempt {(attempts or 0) + 1})")
-        write_session(con, members, note=Path(note), force=True)
-        done = con.execute("SELECT summarized FROM sessions WHERE id=?", (ident,)).fetchone()
-        if done and done[0]:
-            summarized.append(Path(note))
-            notify.send("Session summary added", Path(note).stem, open_path=Path(note), config=CFG)
+        log(f"  trying the summary of {note.name} again (attempt {attempts + 1})")
+        summary_md, status = build_summary(members, force=True)
+        stamp = datetime.now().isoformat(timespec="seconds")
+        if status != "ok":
+            con.execute("UPDATE sessions SET summary_attempts=?, summary_tried_at=? WHERE id=?",
+                        (attempts + 1, stamp, ident))
+            con.commit()
+            continue
+        lines[marks[0]] = summary_md
+        for index, line in enumerate(lines[:marks[0]]):
+            if line == "summary_model: none":
+                lines[index] = f"summary_model: {SUMMARY_MODEL}"
+                break
+        write_private_text(note, "\n".join(lines))
+        con.execute("UPDATE sessions SET summarized=1, summary_status='ok', summary_attempts=?, "
+                    "summary_tried_at=? WHERE id=?", (attempts + 1, stamp, ident))
+        con.commit()
+        log(f"  summary added -> {note.name}")
+        summarized.append(note)
+        notify.send("Session summary added", note.stem, open_path=note, config=CFG)
     return summarized
 
 

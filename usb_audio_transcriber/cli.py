@@ -162,10 +162,11 @@ def exec_cycle(args, root):
     execute(bash, [bash, BIN / "run-cycle.sh", *args], child_env(root))
 
 
-def run_script(name, args, root):
+def run_script(name, args, root, quiet=False):
     """Run a script to completion and return its exit code."""
+    silence = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL} if quiet else {}
     return subprocess.run([PYTHON, str(BIN / name), *args], env=child_env(root),
-                          check=False).returncode
+                          check=False, **silence).returncode
 
 
 def systemctl(*args, check=True):
@@ -271,6 +272,9 @@ def install(args, root):
     systemctl("try-restart", f"{APP_NAME}.timer", check=False)
     # A panel server that was already running is still the old code.
     systemctl("try-restart", f"{APP_NAME}-panel.service", check=False)
+    # An update is the usual cure for recordings that kept failing (a dependency
+    # that no longer fitted): they are tried again now, not a day later.
+    run_script("transcribe.py", ["--forget-failures"], root, quiet=True)
 
     applications = data_home() / "applications"
     icons = data_home() / "icons" / "hicolor" / "scalable" / "apps"

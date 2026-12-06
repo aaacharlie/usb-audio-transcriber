@@ -617,15 +617,16 @@ class TranscriberProfileTests(unittest.TestCase):
                     mock.patch.object(
                         module, "write_private_text", failing_marker_write
                     ):
-                self.assertEqual(module.main(), 0)
+                with self.assertRaisesRegex(OSError, "completion marker"):
+                    module.main()
 
             profile = profiles_for("fast")[0]
             self.assertTrue(audio.is_symlink() or audio.exists())
             self.assertFalse(
                 module.artifacts_complete(audio, profile, comparison=False)
             )
-            self.assertEqual(module.read_failure(audio)["attempts"], 1)
-            self.assertIn("completion marker", module.read_failure(audio)["error"])
+            self.assertIsNone(module.read_failure(audio),
+                              "a write that fails is the machine's problem, not the recording's")
             self.assertEqual(list((root / "vault").glob("*.md")), [],
                              "the note of an unfinished pass must not stay in the vault")
             with closing(sqlite3.connect(state_db)) as connection:
