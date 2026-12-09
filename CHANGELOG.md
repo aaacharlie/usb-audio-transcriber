@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-09
+
+Two entries from the review backlog (#26) that turned out to share one cause: `config.env` was read once, when each script was loaded. Thanks to @hamids-ai-automations, who diagnosed the shared cause, proposed the `configure()` approach used here, and pointed out that the unprotected fixes below were worth pinning first.
+
+### Fixed
+
+- The control panel's count of recordings on the recorder kept using the recorder folder and file types it started with, so a change in Settings showed nothing until the panel service was restarted. The count now notices that `config.env` changed and reads it again (`ingest.configure()`). A file that cannot be read gives no count and keeps the previous settings until it is repaired.
+- A setting the transcriber could not understand (a hand-edited `VAD_MIN_SILENCE_MS="twelve"`, an unknown `SUMMARY_BACKEND`, a missing `config.env`) stopped it while it was being loaded: no notification, and the progress state stayed "active". It is now reported like any other failed cycle, with one "Transcription failed" notification and the reason in the panel, and a repaired file is picked up by the next cycle. `transcribe.py --redo` and `--forget-failures` report it too.
+- While a cycle keeps failing, the progress window no longer opens for a few seconds every minute. It waits until a recording is really being transcribed again, including through a long model load once the cause is fixed.
+
+### Tests
+
+- Six September fixes could be undone without any test failing; each now has a test that fails when it is undone (hidden and non-UTF-8 file names on the recorder, the spellings of `AUDIO_EXTS`, transcripts finished under the other model-profile naming, escaped quotes read by the panel, the per-writer progress file name, the one-line progress text). The new behaviour above is covered the same way: eleven deliberate reverts, eleven failures.
+
 ## [1.3.0] - 2026-12-06
 
 Five features for daily use, and one more fix found while testing them.
