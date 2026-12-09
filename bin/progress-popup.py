@@ -12,6 +12,7 @@ from pipeline_config import has_display, load, read_progress
 
 POLL_SECONDS = 1
 STARTUP_TIMEOUT = 8
+RETRY_TIMEOUT = 15 * 60  # how long to wait for a model to load after a failed cycle
 STALE_TIMEOUT = 20 * 60
 # Phases that legitimately say nothing for a long time: the first model
 # download, and speaker labelling of a long recording on a processor.
@@ -55,6 +56,28 @@ def message(state):
     return "   |   ".join(lines)
 
 
+def worth_opening(state):
+    """Whether there is progress to show.
+
+    Normally that is as soon as work is queued. While the last cycle is on
+    record as failed, the queue alone is not enough: the same failure would
+    open this window for a few seconds every minute for as long as it lasts.
+    Then the window waits until a recording is really being transcribed.
+    """
+    if not state.get("active"):
+        return False
+    if state.get("failure"):
+        return str(state.get("phase") or "").startswith(("Transcribing", "Labelling"))
+    return True
+
+
+def still_trying(state):
+    """After a failure: the transcriber is loading its model again, which can
+    take minutes (a download), so the window keeps waiting for it."""
+    return bool(state.get("active") and state.get("failure")
+                and str(state.get("phase") or "").startswith("Loading"))
+
+
 def desktop_available(config=None, environ=None):
     """Decide whether a progress window can and should be shown at all."""
     headless = (config or {}).get("HEADLESS", "auto").strip().lower()
@@ -74,13 +97,14 @@ def main():
         config = {}
     if not desktop_available(config):
         return 0
-    deadline = time.monotonic() + STARTUP_TIMEOUT
+    started = time.monotonic()
     state = read_progress()
-    while not state.get("active") and time.monotonic() < deadline:
+    while not worth_opening(state):
+        waited = time.monotonic() - started
+        if waited >= (RETRY_TIMEOUT if still_trying(state) else STARTUP_TIMEOUT):
+            return 0
         time.sleep(POLL_SECONDS)
         state = read_progress()
-    if not state.get("active"):
-        return 0
 
     zenity = subprocess.Popen(
         ["zenity", "--progress", "--title=USB Audio Transcription",

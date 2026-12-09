@@ -319,6 +319,15 @@ def count(con, sql):
         return 0
 
 
+def config_signature(path=None):
+    """Changes whenever config.env does: its modification time and size."""
+    try:
+        status = (CFG_PATH if path is None else Path(path)).stat()
+    except OSError:
+        return None
+    return status.st_mtime_ns, status.st_size
+
+
 class RecorderWatch:
     """How many recordings sit on a plugged-in recorder, counted in the background.
 
@@ -334,6 +343,7 @@ class RecorderWatch:
         self.value = None
         self.updated = None
         self.running = False
+        self.config_seen = None
 
     def peek(self):
         with self.lock:
@@ -346,6 +356,14 @@ class RecorderWatch:
     def _scan(self):
         try:
             import ingest
+            # ingest read config.env when it was first imported. When the file
+            # has changed since (a Save in Settings, a hand edit), its settings
+            # are read again, so the count follows the new recorder folder
+            # without a restart of this service.
+            seen = config_signature()
+            if seen != self.config_seen:
+                ingest.configure(load())
+                self.config_seen = seen
             value = len(ingest.find_candidates())
         except Exception:  # discovery must never break the panel
             value = None

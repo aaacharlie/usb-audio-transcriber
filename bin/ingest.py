@@ -14,22 +14,38 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from model_profiles import set_aside
 from pipeline_config import load, log, sync_directory, write_progress
 
-CFG = load()
-ARCHIVE = Path(CFG["ARCHIVE_DIR"])
-QUEUE = Path(CFG["QUEUE_DIR"])
-STATE_DB = Path(CFG["STATE_DB"])
-# "mp3, .wav" and "mp3,wav" mean the same thing here and in transcribe.py.
-EXTS = {entry.strip().lstrip(".").lower() for entry in CFG["AUDIO_EXTS"].split(",") if entry.strip()}
-RECORDER_DIR = CFG.get("RECORDER_DIR", "RECORD")
-PURGE = CFG.get("PURGE_DEVICE", "0") == "1"
-# Extra folders to scan recursively (sync folders, phone exports, network
-# shares). Sources found here are never purged: deleting a synced file would
-# propagate the deletion to every other device.
-WATCH_DIRS = [
-    Path(os.path.expandvars(os.path.expanduser(entry.strip())))
-    for entry in CFG.get("WATCH_DIRS", "").split(":")
-    if entry.strip()
-]
+def configure(config=None):
+    """Read the settings into this module's globals.
+
+    The functions below look the globals up each time they are called, so
+    calling this again makes a long-running process (the control panel's
+    recorder count) follow a change to config.env without a restart. Everything
+    is worked out before anything is assigned: a config that cannot be read
+    leaves the previous settings in place and raises.
+    """
+    global CFG, ARCHIVE, QUEUE, STATE_DB, EXTS, RECORDER_DIR, PURGE, WATCH_DIRS
+    config = load() if config is None else config
+    archive = Path(config["ARCHIVE_DIR"])
+    queue = Path(config["QUEUE_DIR"])
+    state_db = Path(config["STATE_DB"])
+    # "mp3, .wav" and "mp3,wav" mean the same thing here and in transcribe.py.
+    exts = {entry.strip().lstrip(".").lower()
+            for entry in config["AUDIO_EXTS"].split(",") if entry.strip()}
+    # Extra folders to scan recursively (sync folders, phone exports, network
+    # shares). Sources found here are never purged: deleting a synced file would
+    # propagate the deletion to every other device.
+    watch_dirs = [
+        Path(os.path.expandvars(os.path.expanduser(entry.strip())))
+        for entry in config.get("WATCH_DIRS", "").split(":")
+        if entry.strip()
+    ]
+    CFG, ARCHIVE, QUEUE, STATE_DB, EXTS = config, archive, queue, state_db, exts
+    RECORDER_DIR = config.get("RECORDER_DIR", "RECORD")
+    PURGE = config.get("PURGE_DEVICE", "0") == "1"
+    WATCH_DIRS = watch_dirs
+
+
+configure()
 MOUNT_ROOTS = [
     Path("/media") / os.environ.get("USER", "root"),
     Path("/run/media") / os.environ.get("USER", "root"),

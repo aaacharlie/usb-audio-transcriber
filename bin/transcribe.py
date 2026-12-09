@@ -20,20 +20,6 @@ from model_profiles import (ALL_PROFILES, artifact_path, artifacts_complete,
                             failure_path)
 from pipeline_config import load, log, read_progress, sync_directory, write_progress
 
-CFG = load()
-QUEUE = Path(CFG["QUEUE_DIR"])
-VAULT = Path(CFG["VAULT_DIR"])
-STATE_DB = Path(CFG["STATE_DB"])
-MODEL_PROFILES = profiles_for_config(CFG)
-DEVICE = CFG.get("WHISPER_DEVICE", "cpu")
-COMPUTE = CFG.get("WHISPER_COMPUTE", "int8")
-LANG = CFG.get("WHISPER_LANG", "en") or None
-TASK = CFG.get("WHISPER_TASK", "transcribe") or "transcribe"
-# Names and terms you say often, given to the model as a hint for every part of
-# a recording so it spells them the way you do.
-VOCABULARY = " ".join(CFG.get("WHISPER_VOCABULARY", "").split())
-
-
 def thread_count(setting, available=None):
     """Processor threads for transcription: the setting, or every thread when it
     is empty or not a number. Fewer threads leave the machine responsive."""
@@ -45,17 +31,62 @@ def thread_count(setting, available=None):
     return min(wanted, available) if wanted > 0 else available
 
 
-THREADS = thread_count(CFG.get("WHISPER_THREADS", ""))
-VAD = CFG.get("VAD_ENABLED", "1") == "1"
-VAD_MS = int(CFG.get("VAD_MIN_SILENCE_MS", "1200"))
-BACKEND = backend_from_config(CFG)
-FILE_SUMMARY = CFG.get("FILE_SUMMARY", "1").strip() == "1"
-WINDOW = int(CFG.get("MAP_WINDOW_CHARS", "80000"))
-DIARIZE = CFG.get("DIARIZATION", "0").strip() == "1"
-HF_TOKEN = CFG.get("HF_TOKEN", "").strip()
-DIARIZATION_MODEL = CFG.get("DIARIZATION_MODEL", "").strip() or diarize.DEFAULT_MODEL
-DIARIZATION_MIN = CFG.get("DIARIZATION_MIN_SPEAKERS", "").strip()
-DIARIZATION_MAX = CFG.get("DIARIZATION_MAX_SPEAKERS", "").strip()
+CFG = {}
+CONFIG_ERROR = None
+
+
+def configure(config=None):
+    """Read the settings into this module's globals; raises on a config that
+    cannot be read or holds a value that cannot be understood, leaving the
+    previous settings in place."""
+    global CFG, QUEUE, VAULT, STATE_DB, MODEL_PROFILES, DEVICE, COMPUTE, LANG, TASK, VOCABULARY
+    global THREADS, VAD, VAD_MS, BACKEND, FILE_SUMMARY, WINDOW, DIARIZE, HF_TOKEN
+    global DIARIZATION_MODEL, DIARIZATION_MIN, DIARIZATION_MAX, CONFIG_ERROR
+    config = load() if config is None else config
+    settings = {
+        "QUEUE": Path(config["QUEUE_DIR"]),
+        "VAULT": Path(config["VAULT_DIR"]),
+        "STATE_DB": Path(config["STATE_DB"]),
+        "MODEL_PROFILES": profiles_for_config(config),
+        "DEVICE": config.get("WHISPER_DEVICE", "cpu"),
+        "COMPUTE": config.get("WHISPER_COMPUTE", "int8"),
+        "LANG": config.get("WHISPER_LANG", "en") or None,
+        "TASK": config.get("WHISPER_TASK", "transcribe") or "transcribe",
+        # Names and terms you say often, given to the model as a hint for every
+        # part of a recording so it spells them the way you do.
+        "VOCABULARY": " ".join(config.get("WHISPER_VOCABULARY", "").split()),
+        "THREADS": thread_count(config.get("WHISPER_THREADS", "")),
+        "VAD": config.get("VAD_ENABLED", "1") == "1",
+        "VAD_MS": int(config.get("VAD_MIN_SILENCE_MS", "1200")),
+        "BACKEND": backend_from_config(config),
+        "FILE_SUMMARY": config.get("FILE_SUMMARY", "1").strip() == "1",
+        "WINDOW": int(config.get("MAP_WINDOW_CHARS", "80000")),
+        "DIARIZE": config.get("DIARIZATION", "0").strip() == "1",
+        "HF_TOKEN": config.get("HF_TOKEN", "").strip(),
+        "DIARIZATION_MODEL": config.get("DIARIZATION_MODEL", "").strip() or diarize.DEFAULT_MODEL,
+        "DIARIZATION_MIN": config.get("DIARIZATION_MIN_SPEAKERS", "").strip(),
+        "DIARIZATION_MAX": config.get("DIARIZATION_MAX_SPEAKERS", "").strip(),
+    }
+    globals().update(settings)  # only once every value was worked out
+    CFG, CONFIG_ERROR = config, None
+
+
+# A config that cannot be read must not kill the script while it is being
+# loaded: nothing could then tell the desktop. The error is kept, and raised
+# again inside main(), where run() records it and sends the notification.
+try:
+    configure()
+except Exception as exc:
+    CONFIG_ERROR = exc
+
+
+def require_config():
+    """Read the settings again if the first attempt failed, raising what is wrong
+    with them. A config.env repaired since then is picked up here."""
+    if CONFIG_ERROR is not None:
+        configure()
+
+
 DIARIZER = None
 SECTIONS = (
     "## Summary\nA short paragraph.\n\n"
@@ -201,6 +232,7 @@ def queue_mtime(item):
 
 
 def main():
+    require_config()
     QUEUE.mkdir(parents=True, exist_ok=True)
     audio_exts = {"." + entry.strip().lstrip(".").lower()
                   for entry in CFG["AUDIO_EXTS"].split(",") if entry.strip()}
@@ -410,6 +442,7 @@ def announce(notes):
 
 def forget_failures():
     """Give every recording that was set aside a fresh start on the next cycle."""
+    require_config()
     forgotten = 0
     if QUEUE.is_dir():
         for item in QUEUE.iterdir():
@@ -431,6 +464,7 @@ def redo(patterns):
     ("20261206-*" is a whole day). The completion markers go, so every configured
     pass runs again; the earlier note stays in the vault beside the new one.
     """
+    require_config()
     con = sqlite3.connect(STATE_DB)
     queued = 0
     try:
