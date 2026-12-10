@@ -153,6 +153,66 @@ class TranscriberConfigTests(unittest.TestCase):
         self.assertIn("twelve", bench.progress["failure"])
         self.assertEqual(bench.transcribed(), {"a.wav": 0})
 
+    def test_a_language_whisper_does_not_know_is_the_settings_fault_not_the_recordings(self):
+        bench = Transcriber(Path(self.tmp.name), ["a.wav", "b.wav"], WHISPER_LANG="English")
+        self.assertIsInstance(bench.module.CONFIG_ERROR, ValueError)
+        with mock.patch.object(bench.module, "write_progress",
+                               side_effect=lambda **u: bench.progress.update(u)), \
+                mock.patch.object(bench.module, "read_progress", side_effect=lambda: dict(bench.progress)), \
+                mock.patch.object(bench.module.notify, "send") as send:
+            for _ in range(4):  # more cycles than it takes to set a recording aside
+                with self.assertRaisesRegex(ValueError, "WHISPER_LANG"):
+                    bench.module.run()
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(list(bench.archive.glob("*.failed.json")), [],
+                         "no recording is charged with it, so none waits a day once it is corrected")
+        for spelling, read_as in (("EN", "en"), (" en ", "en"), ("", None), ("yue", "yue")):
+            good = Transcriber(Path(tempfile.mkdtemp(dir=self.tmp.name)), [], WHISPER_LANG=spelling)
+            self.assertIsNone(good.module.CONFIG_ERROR, spelling)
+            self.assertEqual(good.module.LANG, read_as)
+
+    def test_the_doctor_refuses_the_same_language_so_the_panel_cannot_save_it(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("doctor_lang", ROOT / "bin" / "doctor.py")
+        doctor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(doctor)
+        base = {"ARCHIVE_DIR": "/a", "QUEUE_DIR": "/q", "STATE_DB": "/s/db", "VAULT_DIR": "/v",
+                "AUDIO_EXTS": "wav"}
+        for wrong in ("English", "en-US", "auto", "jp", "cn"):
+            self.assertTrue(any("WHISPER_LANG" in f for f in doctor.check_config({**base, "WHISPER_LANG": wrong})),
+                            wrong)
+        for fine in ("en", "EN", "", "ja", "zh"):
+            self.assertEqual(doctor.check_config({**base, "WHISPER_LANG": fine}), [], fine)
+
+    def test_the_language_list_is_the_librarys_own(self):
+        try:
+            from faster_whisper.tokenizer import _LANGUAGE_CODES
+        except Exception:
+            self.skipTest("faster-whisper is not installed here")
+        import model_profiles
+        self.assertEqual(set(_LANGUAGE_CODES), set(model_profiles.LANGUAGE_CODES))
+
+    def test_a_folder_that_cannot_be_written_is_announced_once_not_every_minute(self):
+        bench = Transcriber(Path(self.tmp.name), ["a.wav"])
+        pids = iter(range(30163, 30200))
+
+        def cannot_write():
+            # write_private_text names its temporary file after the process, so
+            # the error text differs on every one-minute cycle.
+            raise PermissionError(13, "Permission denied",
+                                  f"/vault/.2026-12-09 1200 transcript.md.{next(pids)}.tmp")
+
+        with mock.patch.object(bench.module, "main", side_effect=cannot_write), \
+                mock.patch.object(bench.module, "write_progress",
+                                  side_effect=lambda **u: bench.progress.update(u)), \
+                mock.patch.object(bench.module, "read_progress", side_effect=lambda: dict(bench.progress)), \
+                mock.patch.object(bench.module.notify, "send") as send:
+            for _ in range(3):
+                with self.assertRaises(PermissionError):
+                    bench.module.run()
+        self.assertEqual(send.call_count, 1)
+        self.assertIn("transcript.md.tmp", bench.progress["failure"])
+
     def test_a_repaired_config_is_picked_up_by_the_next_run(self):
         bench = Transcriber(Path(self.tmp.name), ["a.wav"], MAP_WINDOW_CHARS="lots")
         bench.progress.update(failure="ValueError: old", failure_notified_at="2026-01-01T00:00:00")
@@ -255,6 +315,13 @@ class ProgressWindowTests(unittest.TestCase):
         states = [{**failure, "phase": "Queued for transcription"}] + [loading] * 60 \
             + [{**failure, "phase": "Transcribing (Fast — Distil Large v3)"}]
         self.assertTrue(self.run_main(states), "a minute of loading is longer than the usual 8 s wait")
+
+    def test_after_a_failure_a_long_model_download_still_gets_its_window(self):
+        failure = {"active": True, "failure": "OSError: offline"}
+        loading = {**failure, "phase": "Loading Accurate — Whisper Large v3"}
+        twenty_minutes = [loading] * (20 * 60)
+        states = twenty_minutes + [{**failure, "phase": "Transcribing (Accurate — Whisper Large v3)"}]
+        self.assertTrue(self.run_main(states), "the first transcription after the fix must not run unseen")
 
     def test_a_healthy_cycle_is_unchanged(self):
         self.assertTrue(self.run_main([{"active": True, "phase": "Queued for transcription"}]))

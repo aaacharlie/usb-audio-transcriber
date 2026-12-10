@@ -71,6 +71,7 @@ def transcript_profile():
 
 
 FAILED_MARK = "> AI summary failed ("
+FAILED_MEMBER = "> This recording could not be transcribed"
 # A summary that failed (the machine was offline, the service was busy) is tried
 # again by later cycles: 5 minutes after the failure, then 15, 45, and 135, at
 # most RETRY_LIMIT attempts in all. `sessions.py retry` remains for the rest.
@@ -250,6 +251,54 @@ def write_private_text(path, text):
     sync_directory(path.parent)
 
 
+def writable(folder):
+    """Whether a note can be written into `folder` right now. Asked before a
+    model is: a summary that cannot be saved is paid for again every minute."""
+    probe = folder / f".write-test.{os.getpid()}.tmp"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        try:
+            probe.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+# The one line a note without a summary carries in its Summary section.
+PLACEHOLDERS = ("> AI summary failed (", "> No AI summary", "> AI summary skipped:",
+                "> AI summaries are turned off")
+
+
+def summary_into(text, summary_md, model):
+    """The note `text` with a new summary, and nothing else changed: what its
+    owner typed stays. The summary takes the place of the line that said why
+    there was none; in a note that already has a summary it replaces what is
+    between the Summary and Recordings headings. None when the note no longer
+    has that shape, so the caller writes it afresh."""
+    lines = text.split("\n")
+    if lines.count("## Summary") != 1 or lines.count("## Recordings") != 1:
+        return None
+    top, bottom = lines.index("## Summary"), lines.index("## Recordings")
+    if top > bottom:
+        return None
+    marks = [index for index in range(top + 1, bottom) if lines[index].startswith(PLACEHOLDERS)]
+    if len(marks) == 1:
+        lines[marks[0]] = summary_md
+    elif marks:
+        return None
+    else:
+        lines[top + 1:bottom] = ["", summary_md, ""]
+    for index, line in enumerate(lines[:top]):
+        if line.startswith("summary_model: "):
+            lines[index] = f"summary_model: {model}"
+            break
+    return "\n".join(lines)
+
+
 def unique_note_path(start):
     base = f"{start:%Y-%m-%d} {start:%H%M} session"
     note = VAULT / f"{base}.md"
@@ -310,7 +359,7 @@ def render_note(members, summary_md, summary_status, ident):
     for member in members:
         lines += [f"### {member['start']:%H:%M} - {note_title(member)}", ""]
         if member["status"] == "failed":
-            lines += ["> This recording could not be transcribed"
+            lines += [FAILED_MEMBER +
                       f" ({member.get('error') or 'see var/logs/pipeline.log'})."
                       " The audio is kept in the archive.", ""]
         elif member["status"] == "no_speech" or not member["segments"]:
@@ -361,8 +410,11 @@ def write_session(con, members, note=None, force=False, manual=False):
     ident = session_id(members)
     start = min(member["start"] for member in members)
     end = max(member["end"] for member in members)
+    if not writable(note.parent if note is not None else VAULT):
+        log(f"  the notes folder cannot be written ({note.parent if note is not None else VAULT}); "
+            "this session note waits until it can")
+        return None
     summary_md, status = build_summary(members, force, manual)
-    VAULT.mkdir(parents=True, exist_ok=True)
     # Attempts count the times a model was actually asked.
     earlier = con.execute("SELECT summary_attempts FROM sessions WHERE id=?", (ident,)).fetchone()
     attempts = ((earlier[0] or 0) if earlier else 0) + (1 if status in ("ok", "failed") else 0)
@@ -379,8 +431,20 @@ def write_session(con, members, note=None, force=False, manual=False):
     if note is None and any(member["digest"] in locked_digests(con) for member in members):
         log("  a recording of this session was written by another run meanwhile; skipping")
         return None
+    fresh = None
+    if note is not None and status == "ok" and note.exists():
+        # A summary asked for on a note that exists (Summarize, retry): only the
+        # summary changes, so remarks typed into the note are not thrown away.
+        try:
+            text = note.read_text(encoding="utf-8")
+            # Unless the note still says a recording could not be transcribed
+            # that since was: then its transcript part is out of date as well.
+            if (FAILED_MEMBER in text) == any(m["status"] == "failed" for m in members):
+                fresh = summary_into(text, summary_md, SUMMARY_MODEL)
+        except (OSError, UnicodeDecodeError):
+            fresh = None
     note = note or unique_note_path(start)
-    write_private_text(note, render_note(members, summary_md, status, ident))
+    write_private_text(note, fresh or render_note(members, summary_md, status, ident))
     con.execute(
         "INSERT OR REPLACE INTO sessions "
         "(id, started_at, ended_at, members, note, summarized, created_at, "
@@ -446,14 +510,42 @@ def retry_due(con, now=None):
         if waited < RETRY_FIRST_WAIT * 3 ** (attempts - 1):
             continue
         note = Path(note)
-        try:
-            lines = note.read_text(encoding="utf-8").split("\n")
-        except (OSError, UnicodeDecodeError):
-            lines = []
-        marks = [index for index, line in enumerate(lines) if line.startswith(FAILED_MARK)]
-        if len(marks) != 1:
+
+        def wait_again():
+            con.execute("UPDATE sessions SET summary_tried_at=? WHERE id=?",
+                        (now.isoformat(timespec="seconds"), ident))
+            con.commit()
+
+        def give_up(why):
+            log(f"  the summary of {note.name} is not tried again automatically: {why}")
             con.execute("UPDATE sessions SET summary_attempts=? WHERE id=?", (RETRY_LIMIT, ident))
             con.commit()
+
+        def failure_line():
+            """Where the note reports the failure, or None when it no longer does."""
+            lines = note.read_text(encoding="utf-8").split("\n")
+            marks = [index for index, line in enumerate(lines) if line.startswith(FAILED_MARK)]
+            return (lines, marks[0]) if len(marks) == 1 else None
+
+        try:
+            found = failure_line()
+        except FileNotFoundError:
+            if note.parent.is_dir():
+                give_up("the note was renamed or removed")
+            else:  # the whole notes folder is away (an unmounted or network drive)
+                log(f"  {note.parent} is not there; the summary of {note.name} waits")
+                wait_again()
+            continue
+        except (OSError, UnicodeDecodeError) as exc:
+            log(f"  {note.name} cannot be read right now ({exc}); its summary waits")
+            wait_again()
+            continue
+        if found is None:
+            give_up("the line that reported the failure was edited or removed")
+            continue
+        if not writable(note.parent):
+            log(f"  {note.parent} cannot be written; the summary of {note.name} waits")
+            wait_again()
             continue
         digests = set(json.loads(members_json))
         members = load_recordings(con, digests)
@@ -467,14 +559,33 @@ def retry_due(con, now=None):
                         (attempts + 1, stamp, ident))
             con.commit()
             continue
-        lines[marks[0]] = summary_md
-        for index, line in enumerate(lines[:marks[0]]):
+        # The attempt is on record before the note is touched: a write that
+        # fails must not make the next cycle ask (and pay) the model again.
+        con.execute("UPDATE sessions SET summary_attempts=?, summary_tried_at=? WHERE id=?",
+                    (attempts + 1, stamp, ident))
+        con.commit()
+        # The model took seconds or minutes. The note is read again now, so
+        # that whatever was typed into it meanwhile is kept.
+        try:
+            found = failure_line()
+        except (OSError, UnicodeDecodeError) as exc:
+            log(f"  {note.name} cannot be read any more ({exc}); the summary is tried again later")
+            continue
+        if found is None:
+            give_up("the line that reported the failure was edited or removed meanwhile")
+            continue
+        lines, mark = found
+        lines[mark] = summary_md
+        for index, line in enumerate(lines[:mark]):
             if line == "summary_model: none":
                 lines[index] = f"summary_model: {SUMMARY_MODEL}"
                 break
-        write_private_text(note, "\n".join(lines))
-        con.execute("UPDATE sessions SET summarized=1, summary_status='ok', summary_attempts=?, "
-                    "summary_tried_at=? WHERE id=?", (attempts + 1, stamp, ident))
+        try:
+            write_private_text(note, "\n".join(lines))
+        except OSError as exc:
+            log(f"  {note.name} could not be written ({exc}); the summary is tried again later")
+            continue
+        con.execute("UPDATE sessions SET summarized=1, summary_status='ok' WHERE id=?", (ident,))
         con.commit()
         log(f"  summary added -> {note.name}")
         summarized.append(note)
@@ -540,8 +651,17 @@ def rebuild(con, date):
     """Forget the sessions that started on a date and regenerate them. Returns
     None, changing nothing, when that would throw summaries away for good."""
     rows = con.execute(
-        "SELECT id, note FROM sessions WHERE started_at LIKE ?", (f"{date}%",)
+        "SELECT id, note, members FROM sessions WHERE started_at LIKE ?", (f"{date}%",)
     ).fetchall()
+    for _ident, note, members_json in rows:
+        digests = set(json.loads(members_json))
+        members = load_recordings(con, digests)
+        if not all(member["complete"] for member in members):
+            # Its note would be deleted now and could only come back after the
+            # next cycle, by then without the summary a rebuild is owed.
+            log(f"A recording of {Path(note).name} is still waiting to be transcribed. "
+                "Run the rebuild again after the next cycle. Nothing was changed.")
+            return None
     summarized = con.execute(
         "SELECT COUNT(*) FROM sessions WHERE started_at LIKE ? AND summarized=1", (f"{date}%",)
     ).fetchone()[0]
@@ -551,7 +671,7 @@ def rebuild(con, date):
         log(f"{summarized} session(s) on {date} have an AI summary and no summary backend is "
             "usable right now, so rebuilding would lose them. Nothing was changed.")
         return None
-    for ident, note in rows:
+    for ident, note, _members in rows:
         Path(note).unlink(missing_ok=True)
         con.execute("DELETE FROM sessions WHERE id=?", (ident,))
     con.commit()
@@ -629,8 +749,13 @@ def main(argv=None):
     parser.add_argument("--backend", choices=("command", "openai", "openrouter"),
                         help="use this summary backend for this run only")
     args = parser.parse_args(argv)
-    if args.command == "rebuild" and not args.date:
-        parser.error("rebuild needs --date YYYY-MM-DD")
+    if args.command == "rebuild":
+        if not args.date:
+            parser.error("rebuild needs --date YYYY-MM-DD")
+        try:  # "2026-12-1" means the 1st; "2026-12-0" must not match the 1st to the 9th
+            args.date = datetime.strptime(args.date.strip(), "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            parser.error(f"--date {args.date!r} is not a date; write it as YYYY-MM-DD")
     if args.command == "summarize" and not args.id:
         parser.error("summarize needs at least one --id")
     if args.backend:

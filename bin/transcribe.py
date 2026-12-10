@@ -5,6 +5,7 @@ import fnmatch
 import gc
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -15,9 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diarize
 import notify
 from llm import backend_from_config, split_windows
-from model_profiles import (ALL_PROFILES, artifact_path, artifacts_complete,
-                            profiles_for_config, read_failure, set_aside, MAX_ATTEMPTS,
-                            failure_path)
+from model_profiles import (ALL_PROFILES, MAX_ATTEMPTS, artifact_path, artifacts_complete,
+                            decoding_options, failure_path, language_problem, profiles_for_config, read_failure,
+                            set_aside)
 from pipeline_config import load, log, read_progress, sync_directory, write_progress
 
 def thread_count(setting, available=None):
@@ -50,7 +51,8 @@ def configure(config=None):
         "MODEL_PROFILES": profiles_for_config(config),
         "DEVICE": config.get("WHISPER_DEVICE", "cpu"),
         "COMPUTE": config.get("WHISPER_COMPUTE", "int8"),
-        "LANG": config.get("WHISPER_LANG", "en") or None,
+        # "EN" is en. An empty value lets the model detect the language.
+        "LANG": config.get("WHISPER_LANG", "en").strip().lower() or None,
         "TASK": config.get("WHISPER_TASK", "transcribe") or "transcribe",
         # Names and terms you say often, given to the model as a hint for every
         # part of a recording so it spells them the way you do.
@@ -67,6 +69,11 @@ def configure(config=None):
         "DIARIZATION_MIN": config.get("DIARIZATION_MIN_SPEAKERS", "").strip(),
         "DIARIZATION_MAX": config.get("DIARIZATION_MAX_SPEAKERS", "").strip(),
     }
+    # A language the model does not know would fail every recording in turn,
+    # and set each aside for a day: it is the setting that is wrong, not them.
+    problem = language_problem(config.get("WHISPER_LANG", "en"))
+    if problem:
+        raise ValueError(problem)
     globals().update(settings)  # only once every value was worked out
     CFG, CONFIG_ERROR = config, None
 
@@ -288,7 +295,13 @@ def main():
                     log(f"  !! {audio.name} failed ({type(exc).__name__}: {exc}); "
                         f"attempt {attempts}")
                 else:
+                    earlier = read_failure(audio) or {}
                     failure_path(audio).unlink(missing_ok=True)
+                    if earlier.get("attempts", 0) >= MAX_ATTEMPTS:
+                        day = datetime.fromtimestamp(audio.stat().st_mtime)
+                        log(f"  {audio.name} had been set aside and is transcribed now. If its "
+                            "session note still says it could not be transcribed, press Summarize "
+                            f"on that session or run sessions.py rebuild --date {day:%Y-%m-%d}.")
                     notes_written.append(note)
                 completed += 1
             del model
@@ -326,7 +339,7 @@ def transcribe_one(model, audio, profile, comparison, total_work, completed):
                    current_file=audio.name,
                    current_percent=0,
                    eta_seconds=None)
-    kwargs = {"language": LANG, "task": TASK, "beam_size": 5}
+    kwargs = {"language": LANG, "task": TASK, "beam_size": 5, **decoding_options(profile)}
     if VOCABULARY:
         kwargs["hotwords"] = VOCABULARY
     if VAD:
@@ -499,13 +512,22 @@ def redo(patterns):
         con.close()
     if queued:
         log(f"{queued} recording(s) will be transcribed again on the next cycle. Earlier notes "
-            "are kept; run sessions.py rebuild --date for the day to refresh its session note.")
+            "are kept; after that cycle, run sessions.py rebuild --date for the day to refresh "
+            "its session note.")
     else:
         log("No archived recording matches.")
     return 0 if queued else 1
 
 
 FAILURE_REMINDER_SECONDS = 6 * 60 * 60
+
+
+def failure_signature(exc):
+    """The failure as one line that is the same from one cycle to the next. A
+    file that could not be written is named by its temporary name, which holds
+    the process number: left in, every minute's failure would look like news."""
+    text = re.sub(r"\.\d+\.tmp\b", ".tmp", f"{type(exc).__name__}: {exc}")
+    return text[:300]
 
 
 def failure_is_news(signature, previous, now=None):
@@ -525,7 +547,7 @@ def run():
     try:
         code = main()
     except BaseException as exc:
-        signature = f"{type(exc).__name__}: {exc}"[:300]
+        signature = failure_signature(exc)
         previous = read_progress()
         update = {"active": False, "phase": "Transcription failed",
                   "error": type(exc).__name__, "failure": signature}

@@ -14,7 +14,7 @@ import tempfile
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from model_profiles import profiles_for_config
+from model_profiles import language_problem, profiles_for_config
 from pipeline_config import ROOT, load
 
 
@@ -60,6 +60,9 @@ def check_config(config):
     task = config.get("WHISPER_TASK", "transcribe").strip() or "transcribe"
     if task not in {"transcribe", "translate"}:
         failures.append("WHISPER_TASK must be transcribe or translate")
+    problem = language_problem(config.get("WHISPER_LANG", "en"))
+    if problem:
+        failures.append(problem)
     for name, default in (
         ("VAD_MIN_SILENCE_MS", "1200"),
         ("MAP_WINDOW_CHARS", "80000"),
@@ -165,6 +168,23 @@ def check_watch_dirs(config):
         for entry in watch_dirs(config)
         if entry.is_absolute() and not entry.is_dir()
     ]
+
+
+def ollama_context_warning(config):
+    """Ollama, on a machine without a large graphics card, reads about 4,000
+    tokens of a prompt (roughly a quarter of an hour of talk) and drops the
+    rest without an error, the instructions at the top first. Summaries are
+    sent through its OpenAI-compatible address, which cannot raise that limit
+    per request, so the server has to be started with a larger one."""
+    if config.get("SUMMARY_BACKEND", "").strip().lower() != "openai":
+        return []
+    base_url = config.get("LLM_BASE_URL", "").strip() or "http://127.0.0.1:11434/v1"
+    if ":11434" not in base_url:
+        return []
+    return ["summaries through Ollama: by default Ollama reads only about 4,000 tokens of a "
+            "prompt and silently drops the rest, so a long session is summarized from its last "
+            "minutes only. Start Ollama with OLLAMA_CONTEXT_LENGTH=32000 (see "
+            "docs/configuration.md, \"Ollama and long recordings\")"]
 
 
 def writable_parent(path, is_file=False):
@@ -363,6 +383,7 @@ def main(argv=None):
 
     if config:
         warnings.extend(check_watch_dirs(config))
+        warnings.extend(ollama_context_warning(config))
         for setting in PATH_SETTINGS:
             value = config.get(setting, "").strip()
             if not value:

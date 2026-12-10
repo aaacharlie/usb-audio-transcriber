@@ -312,12 +312,28 @@ def archive_path_for(src):
     timestamp = datetime.fromtimestamp(src.stat().st_mtime)
     directory = ARCHIVE / f"{timestamp:%Y}" / f"{timestamp:%m}" / f"{timestamp:%d}"
     directory.mkdir(parents=True, exist_ok=True)
-    destination = directory / f"{timestamp:%Y%m%d-%H%M%S}_{src.stem}{src.suffix.lower()}"
+    stem = archive_stem(src.stem)
+    destination = directory / f"{timestamp:%Y%m%d-%H%M%S}_{stem}{src.suffix.lower()}"
     number = 1
     while destination.exists():
-        destination = directory / f"{timestamp:%Y%m%d-%H%M%S}_{src.stem}_{number}{src.suffix.lower()}"
+        destination = directory / f"{timestamp:%Y%m%d-%H%M%S}_{stem}_{number}{src.suffix.lower()}"
         number += 1
     return destination
+
+
+# A file name may be 255 bytes long. The archive adds a time in front, and the
+# transcript files and the half-made copy add up to 30 bytes behind
+# (".accurate.complete.json", "_12", ".partial"): a longer original name was
+# skipped on every cycle, with only a line in the log to say so.
+STEM_BYTES = 180
+
+
+def archive_stem(stem):
+    """The original name, cut to a length the archive can always store."""
+    raw = stem.encode("utf-8", "surrogateescape")
+    if len(raw) <= STEM_BYTES:
+        return stem
+    return raw[:STEM_BYTES].decode("utf-8", "ignore").rstrip() or "recording"
 
 
 PARTIAL_SUFFIX = ".partial"

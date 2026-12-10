@@ -50,7 +50,7 @@ class ProgressStateTests(unittest.TestCase):
             "imported_files": 1, "total_files": 1, "files_completed": 0,
             "current_file": "recording.wav", "eta_seconds": 75,
         })
-        self.assertIn("USB: 2 audio file(s) detected; 1 new", text)
+        self.assertIn("Found: 2 audio file(s); 1 new", text)
         self.assertIn("Files: 0/1 complete", text)
         self.assertIn("About 1m 15s remaining", text)
 

@@ -168,6 +168,31 @@ class IndexTests(unittest.TestCase):
 
 
 class CommandTests(unittest.TestCase):
+    def test_a_date_typed_without_its_zero_is_the_same_date(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory))
+            fixture.recording(at(9, 30), [seg(3, "Deposit returned in full.", "Speaker 1")])
+            search = load_search(fixture.config)
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+                day = at(9, 30)
+                padded = f"{day:%Y-%m-%d}"
+                loose = f"{day.year}-{day.month}-{day.day}"
+                self.assertEqual(search.main(["--since", padded, "deposit"]), 0)
+                self.assertEqual(search.main(["--since", loose, "deposit"]), 0,
+                                 "compared as text, the unpadded date left out everything after the 9th")
+
+    def test_output_piped_into_head_ends_quietly(self):
+        search = load_search({"STATE_DB": "/x", "AUDIO_EXTS": "wav"})
+
+        def reader_left():
+            raise BrokenPipeError(32, "Broken pipe")
+
+        with mock.patch.object(search.os if hasattr(search, "os") else os, "dup2") as dup2:
+            self.assertEqual(search.quiet_pipe(reader_left), 0)
+        dup2.assert_called_once()
+        self.assertEqual(search.quiet_pipe(lambda: 3), 3)
+
     def test_index_flag_refreshes_and_search_reports_exit_codes(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Fixture(Path(directory))
