@@ -4,6 +4,33 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-10
+
+Five features from the research round after 1.4.0, chosen for what a daily user gains for little added machinery. None of them adds a dependency, and without a summary backend everything behaves as before.
+
+### Added
+
+- **Sessions have titles.** A summarized session is called what it was about ("Roof estimate with Dale") and no longer only "2026-12-09 0900 session": in the control panel's lists, in notifications, and in the note itself as its heading, its `title` property and an alias, so Obsidian's quick switcher and `[[` find it by name. The file keeps its dated name, so existing links keep working. **Rename** on the Sessions page (or `sessions.py title --id ID --set "..."`) gives a session a title of your own, which later summaries keep. Notes that already exist get their title the next time they are summarized.
+- **Follow-ups you can tick.** The summary's follow-ups are written as real checkboxes (`- [ ]`), which Obsidian shows as tasks; a model that writes plain bullets is corrected. The bundled prompt now asks for Decisions and Follow-ups as two sections. **Home lists the open follow-ups from all recent sessions**, with any task you typed into a session note yourself; ticking one there ticks it in the note, and the other way round. Only that one line of the note is changed.
+- **Summaries laid out for the kind of recording.** Five prompts beside the general one: `meeting`, `phone-call`, `site-visit`, `voice-memo` and `lecture` (`prompts/templates/`). Choose the usual one with `SESSION_TEMPLATE` (Settings, AI summaries), or another for a single summary with the second picker on the Sessions page or `sessions.py summarize --template NAME`. A prompt of your own in `prompts/templates/` beside `config.env` appears in the same lists; `sessions.py templates` shows them all. `SESSION_PROMPT_FILE` still replaces the general prompt.
+- **A search result opens its note at the line that matched**, marked, and no longer at the top of the note. The time beside a result also plays the recording from that moment. Both in the desktop window and on the web page, and in a note of any length.
+- **Notes open in Obsidian.** "Open" in a note's header and a click on a "note ready" notification open the note in Obsidian when the notes folder is inside a vault and Obsidian is installed; otherwise in the text editor, as before. The button says which.
+
+### Changed
+
+- Every summary prompt, your own included, is sent with one added line asking for a title. A model that ignores it changes nothing: the note keeps its dated heading.
+- A session note with a title has the title as its heading and the date on the line below it.
+
+### Tests
+
+- 29 new tests, 406 to 435. The five features were also driven by hand: on the web page in a real Chromium (ticking a follow-up through to the note file, renaming, summarizing as a phone call, a search hit opening at its line and playing), and in the GTK window under Broadway, including the jump to a line 6,666 lines into a 12,000-line note.
+
+### Not in this release
+
+- Titles for single transcript notes, and searching by title.
+- A session whose note was renamed as a file in Obsidian is still looked for under its old name.
+
+
 ## [1.4.0] - 2026-12-10
 
 A new look for the control panel, one change to how the fast model is run, and the results of a second independent review: three reviewers and a hands-on tester went through 1.3.1, and every defect below was reproduced before it was fixed.

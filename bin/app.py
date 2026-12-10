@@ -75,9 +75,11 @@ PALETTE = {
 # The same palette for text drawn with Pango (notes, search hits), which CSS cannot reach.
 TONES = {
     False: {"link": "#0369a1", "muted": "#526079", "bad": "#b91c1c", "chip_bg": "#e0f2fe",
-            "chip_fg": "#0369a1", "hit_bg": "#fde68a", "hit_alpha": "100%", "hit_fg": "#0f172a"},
+            "chip_fg": "#0369a1", "hit_bg": "#fde68a", "hit_alpha": "100%", "hit_fg": "#0f172a",
+            "found_bg": "#fef3c7"},
     True: {"link": "#7dd3fc", "muted": "#9aa8bd", "bad": "#fca5a5", "chip_bg": "#1a374f",
-           "chip_fg": "#7dd3fc", "hit_bg": "#f59e0b", "hit_alpha": "30%", "hit_fg": "#fde68a"},
+           "chip_fg": "#7dd3fc", "hit_bg": "#f59e0b", "hit_alpha": "30%", "hit_fg": "#fde68a",
+           "found_bg": "#3a2f12"},
 }
 
 # Everything else is stock libadwaita; the rules below only cover what it has no
@@ -317,6 +319,50 @@ def section_audio(heading, sections, position):
     return None, True
 
 
+def session_labels(session):
+    """(title, subtitle) of a session's row: its title when it has one, with
+    the time underneath; otherwise the time, and the note's name underneath."""
+    span = f"{when(session.get('started_at'))} to {(session.get('ended_at') or '')[11:16]}"
+    if session.get("title"):
+        return session["title"], span
+    return span, session.get("note_name") or ""
+
+
+def template_choices(status):
+    """The "summarize as" picker: [(name, label)], the usual kind first (sent as "")."""
+    kinds = (status or {}).get("templates") or []
+    usual = next((kind["label"] for kind in kinds if kind["name"] == (status or {}).get("template")),
+                 "General")
+    return [("", f"Usual layout ({usual})")] + [(kind["name"], f"As: {kind['label']}") for kind in kinds
+                                                if kind["name"] != (status or {}).get("template")]
+
+
+def open_followups(items, limit=None):
+    """The follow-ups still to do, in the order given; with `limit`, the first few."""
+    waiting = [item for item in items or [] if not item.get("done")]
+    return waiting if limit is None else waiting[:limit]
+
+
+def nearest_play(plays, audio, seconds):
+    """Which playable line of a note a search hit points at: the last line of
+    that recording at or before the hit's time. `plays` is the note window's
+    list of (start, end, audio, seconds). A note that names its recording
+    differently from the search index (compressed since) is matched on time
+    alone. None when the note has no such line."""
+    if seconds is None:
+        return None
+    for same_recording in (True, False):
+        found = None
+        for index, (_start, _end, line_audio, at) in enumerate(plays):
+            if same_recording and line_audio != audio:
+                continue
+            if at <= seconds + 0.5 and (found is None or at >= plays[found][3]):
+                found = index
+        if found is not None:
+            return found
+    return None
+
+
 def playback_problem(message):
     """What to tell the user when a recording will not play, from GTK's own
     words: a GTK without a player, a missing decoder and a damaged file need
@@ -374,7 +420,7 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
     import gi
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
-    from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
+    from gi.repository import Adw, Gdk, Gio, GLib, GObject, Graphene, Gtk, Pango
 
     api = Api(base_url, token, verbose)
 
@@ -593,7 +639,9 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             self.path = note["path"]
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
             header = Adw.HeaderBar()
-            header.pack_start(button("Open in your editor", lambda: parent.open_path(self.path)))
+            in_obsidian = (parent.status or {}).get("notes_open_in") == "obsidian"
+            header.pack_start(button("Open in Obsidian" if in_obsidian else "Open in your editor",
+                                     lambda: parent.open_path(self.path)))
             box.append(header)
             self.media = None
             self.playing = None
@@ -654,6 +702,7 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
                                            "pixels-below-lines": 10}),
                                 ("muted", {}),
                                 ("chip", {"weight": Pango.Weight.BOLD, "font-features": "tnum"}),
+                                ("found", {}),  # the line a search hit pointed at
                                 ("link", {"underline": Pango.Underline.SINGLE})):
                 tag = Gtk.TextTag(name=name)
                 for key, value in props.items():
@@ -668,6 +717,7 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             self.tags["muted"].set_property("foreground", tone("muted"))
             self.tags["chip"].set_property("foreground", tone("chip_fg"))
             self.tags["chip"].set_property("background", tone("chip_bg"))
+            self.tags["found"].set_property("paragraph-background", tone("found_bg"))
 
         def show_meta(self, pairs):
             """The front matter: keys and values in two aligned columns, two pairs a row."""
@@ -815,6 +865,47 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             self.render(note["text"], note)
             self.scroller.get_vadjustment().set_value(0)
 
+        def jump_to(self, audio, seconds, play=False):
+            """Bring the line a search hit pointed at into view and mark it;
+            with `play`, start the recording there as well."""
+            index = nearest_play(self.plays, audio, seconds)
+            if index is None:
+                return
+            start, _end, line_audio, _at = self.plays[index]
+            buffer = self.view.get_buffer()
+            first = buffer.get_iter_at_offset(start)
+            last = first.copy()
+            if not last.ends_line():
+                last.forward_to_line_end()
+            buffer.apply_tag(self.tags["found"], first, last)
+
+            state = {"left": 40, "steady": 0, "y": None, "set": None}
+
+            def scroll():
+                # The text view is not the scrolling widget (it sits in a column
+                # inside the scroller), so its own scroll_to_iter does nothing.
+                # A long note is measured bit by bit, and until then the place
+                # of a far line is an estimate: follow it until it stops moving.
+                state["left"] -= 1
+                adjustment = self.scroller.get_vadjustment()
+                if state["set"] is not None and abs(adjustment.get_value() - state["set"]) > 1:
+                    return False  # the reader has scrolled; do not pull the note back
+                where = self.view.get_iter_location(buffer.get_iter_at_offset(start))
+                _x, y = self.view.buffer_to_window_coords(Gtk.TextWindowType.WIDGET, where.x, where.y)
+                content = self.scroller.get_child().get_child()
+                found, point = self.view.compute_point(content, Graphene.Point().init(0, y))
+                page = adjustment.get_page_size()
+                if found and point.y <= adjustment.get_upper():
+                    top = max(0, point.y - page / 3)
+                    adjustment.set_value(min(top, max(0, adjustment.get_upper() - page)))
+                    state["set"] = adjustment.get_value()
+                    state["steady"] = state["steady"] + 1 if state["y"] == round(point.y) else 0
+                    state["y"] = round(point.y)
+                return state["left"] > 0 and state["steady"] < 3
+            GLib.timeout_add(250, scroll)
+            if play and line_audio:
+                self.play_from(line_audio, seconds)
+
     class Window(Adw.ApplicationWindow):
         def __init__(self, app):
             super().__init__(application=app, title=TITLE, default_width=1120, default_height=780)
@@ -841,6 +932,7 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
                 self.show_page(page)
             self.refresh_status()
             self.load_recordings()
+            self.load_followups()
             self.poll_jobs()
             GLib.timeout_add_seconds(4, self.tick)
 
@@ -982,6 +1074,15 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
                 tiles.append(tile)
             box.append(tiles)
 
+            # Every checkbox in the recent session notes; ticking one here ticks it in the note.
+            self.followups = []
+            self.all_followups = False
+            self.home_followups = group("Follow-ups")
+            self.home_followups.set_visible(False)
+            self.home_followups_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+            self.home_followups_list.add_css_class("boxed-list")
+            self.home_followups.add(self.home_followups_list)
+            box.append(self.home_followups)
             self.home_recordings = group("Recent recordings")
             self.home_recordings_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
             self.home_recordings_list.add_css_class("boxed-list")
@@ -1122,6 +1223,7 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             self.set_state(*headline(status, running["label"] if running else None))
             self.render_home()
             self.fill_backend_picker()
+            self.fill_template_picker()
             # The lists follow the pipeline: when a cycle imports, transcribes, or
             # writes a session note, the counts change and the lists load again.
             library, notes = library_marks(status)
@@ -1129,6 +1231,7 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
                 self.load_recordings()
             if self.notes_seen not in (None, notes) and not running:
                 self.load_sessions()
+                self.load_followups()
             self.library_seen, self.notes_seen = library, notes
 
         def start_job(self, kind, params):
@@ -1172,6 +1275,7 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             else:
                 if self.stack.get_visible_child_name() == "sessions":
                     self.load_sessions()
+                self.load_followups()  # a summary may have listed new ones
                 self.refresh_status()
 
         def toggle_timer(self):
@@ -1184,11 +1288,16 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             scrolled, box = page_box()
             self.backend_picker = Gtk.DropDown.new_from_strings([label for _, label in BACKENDS])
             self.backend_picker.set_valign(Gtk.Align.CENTER)
+            # The kind of recording the next summary is laid out for.
+            self.templates = template_choices(None)
+            self.template_picker = Gtk.DropDown.new_from_strings([label for _, label in self.templates])
+            self.template_picker.set_valign(Gtk.Align.CENTER)
+            self.template_picker.set_tooltip_text("The kind of recording to lay the summary out for")
             intro = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
             intro.append(page_head(
-                "Sessions", self.backend_picker,
+                "Sessions", self.backend_picker, self.template_picker,
                 button("Summarize all without a summary",
-                       lambda: self.start_job("retry", {"backend": self.backend_choice()})),
+                       lambda: self.start_job("retry", self.summary_choices())),
                 button("Summarize selected", self.summarize_selected, "suggested-action")))
             intro.append(dim("A session is one sitting: recordings less than a few minutes apart, "
                              "stitched into one note. Summarizing sends that note's combined transcript "
@@ -1221,6 +1330,21 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
         def backend_choice(self):
             return BACKENDS[self.backend_picker.get_selected()][0]
 
+        def fill_template_picker(self):
+            choices = template_choices(self.status)
+            if choices != self.templates:
+                chosen = self.templates[self.template_picker.get_selected()][0]
+                self.templates = choices
+                self.template_picker.set_model(Gtk.StringList.new([label for _, label in choices]))
+                names = [name for name, _ in choices]
+                self.template_picker.set_selected(names.index(chosen) if chosen in names else 0)
+            self.template_picker.set_visible(len(choices) > 1)
+
+        def summary_choices(self, **more):
+            """What every summary job is started with: the backend and the kind picked above."""
+            chosen = self.templates[min(self.template_picker.get_selected(), len(self.templates) - 1)][0]
+            return {"backend": self.backend_choice(), "template": chosen, **more}
+
         def load_sessions(self):
             def done(rows, error):
                 if error:
@@ -1237,9 +1361,8 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             self.sessions_list.set_visible(bool(self.sessions))
             states = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)  # one column of states
             for session in self.sessions:
-                ended = (session.get("ended_at") or "")[11:16]
-                row = Adw.ActionRow(title=f"{when(session['started_at'])} to {ended}",
-                                    subtitle=esc(session.get("note_name") or ""))
+                title, subtitle = session_labels(session)
+                row = Adw.ActionRow(title=esc(title), subtitle=esc(subtitle))
                 row.add_css_class("numeric")
                 check = Gtk.CheckButton(valign=Gtk.Align.CENTER)
                 self.session_checks[session["id"]] = check
@@ -1261,10 +1384,36 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
                 view.set_sensitive(bool(session.get("note_exists")))
                 row.add_suffix(view)
                 summarize = button("Summarize", lambda s=session: self.start_job(
-                    "summarize", {"ids": [s["id"]], "backend": self.backend_choice()}), "flat")
+                    "summarize", self.summary_choices(ids=[s["id"]])), "flat")
                 summarize.add_css_class("accent")
                 row.add_suffix(summarize)
+                row.add_suffix(self.rename_button(session))
                 self.sessions_list.append(row)
+
+        def rename_button(self, session):
+            """Rename: a small field under the button, saved with Enter or Save."""
+            entry = Gtk.Entry(text=session.get("title") or "", width_chars=36, max_length=120,
+                              placeholder_text="A title for this session")
+            save = Gtk.Button(label="Save")
+            save.add_css_class("suggested-action")
+            inside = Gtk.Box(spacing=8, margin_top=10, margin_bottom=10, margin_start=10, margin_end=10)
+            inside.append(entry)
+            inside.append(save)
+            popover = Gtk.Popover(child=inside)
+            rename = Gtk.MenuButton(label="Rename", popover=popover, valign=Gtk.Align.CENTER,
+                                    tooltip_text="Give this session a title of your own")
+            for css in ("flat", "accent"):
+                rename.add_css_class(css)
+
+            def apply(*_):
+                title = " ".join(entry.get_text().split())
+                if title:
+                    popover.popdown()
+                    self.jobs_sessions.group.set_visible(True)
+                    self.start_job("rename", {"id": session["id"], "title": title})
+            save.connect("clicked", apply)
+            entry.connect("activate", apply)
+            return rename
 
         def summarize_selected(self):
             ids = [ident for ident, check in self.session_checks.items() if check.get_active()]
@@ -1272,7 +1421,7 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
                 self.toast("Tick at least one session first.")
                 return
             self.jobs_sessions.group.set_visible(True)
-            self.start_job("summarize", {"ids": ids, "backend": self.backend_choice()})
+            self.start_job("summarize", self.summary_choices(ids=ids))
 
         # ------------------------------------------------------------ recordings
         def build_recordings(self):
@@ -1297,6 +1446,55 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
                 self.recordings = rows or []
                 self.show_recordings()
             call(lambda: api.request("/api/recordings"), done)
+
+        def load_followups(self):
+            def done(items, error):
+                if error:
+                    return  # Home stays as it was; the status line already says when the panel is away
+                self.followups = items or []
+                self.show_followups()
+            call(lambda: api.request("/api/followups"), done)
+
+        def show_followups(self):
+            items = self.followups
+            waiting = open_followups(items)
+            shown = waiting if self.all_followups else waiting[:8]
+            clear(self.home_followups_list)
+            self.home_followups.set_visible(bool(items))
+            finished = len(items) - len(waiting)
+            self.home_followups.set_description(
+                f"{len(waiting)} open" + (f" \u00b7 {finished} done" if finished else ""))
+            for item in shown:
+                row = Adw.ActionRow(title=esc(item["text"]), title_lines=3,
+                                    subtitle=esc(item.get("title") or when(item.get("started_at"))))
+                check = Gtk.CheckButton(valign=Gtk.Align.CENTER, tooltip_text="Done")
+                check.connect("toggled", lambda box, i=item: self.tick_followup(i, box.get_active()))
+                row.add_prefix(check)
+                note = button("Note", lambda i=item: self.view_note(i["note"]), "flat")
+                note.add_css_class("accent")
+                row.add_suffix(note)
+                self.home_followups_list.append(row)
+            if not waiting:
+                self.home_followups_list.append(Adw.ActionRow(
+                    title="Nothing open", subtitle="Follow-ups from new summaries appear here."))
+            elif len(waiting) > len(shown):
+                more = Adw.ActionRow(title=f"Show all {len(waiting)}", activatable=True)
+                more.connect("activated", lambda *_: (setattr(self, "all_followups", True),
+                                                      self.show_followups()))
+                self.home_followups_list.append(more)
+
+        def tick_followup(self, item, done_now):
+            def done(_reply, error):
+                if error:
+                    self.toast(str(error))
+                    self.load_followups()
+                    return
+                item["done"] = done_now
+                waiting = len(open_followups(self.followups))
+                self.home_followups.set_description(
+                    f"{waiting} open \u00b7 {len(self.followups) - waiting} done")
+            call(lambda: api.request("/api/followup", body={
+                "note": item["note"], "line": item["line"], "text": item["text"], "done": done_now}), done)
 
         def show_recordings(self):
             rows = self.recordings
@@ -1425,13 +1623,24 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
                                 margin_top=10, margin_bottom=12, margin_start=12, margin_end=14)
                 head = Gtk.Box(spacing=10)
                 link = Gtk.Label(xalign=0, wrap=True)
+                moment = (hit.get("audio"), hit.get("start_seconds") or 0)
                 if hit.get("note"):
+                    # The note opens at the line that matched, not at its top.
                     link.set_markup(f'<a href="note">{esc(note_label(hit))}</a>')
-                    link.connect("activate-link", lambda _l, _uri, n=hit["note"]: (self.view_note(n), True)[1])
+                    link.connect("activate-link", lambda _l, _uri, n=hit["note"], m=moment:
+                                 (self.view_note(n, at=m), True)[1])
                 else:
                     link.set_text(note_label(hit))
                 head.append(link)
-                at = Gtk.Label(label=stamp(hit.get("start_seconds")), valign=Gtk.Align.CENTER)
+                if hit.get("note"):
+                    # The time plays the recording from that moment, in the note.
+                    at = Gtk.Button(label="\u25b6 " + stamp(hit.get("start_seconds")),
+                                    valign=Gtk.Align.CENTER, tooltip_text="Open the note here and play")
+                    at.add_css_class("flat")
+                    at.connect("clicked", lambda _b, n=hit["note"], m=moment:
+                               self.view_note(n, at=m, play=True))
+                else:
+                    at = Gtk.Label(label=stamp(hit.get("start_seconds")), valign=Gtk.Align.CENTER)
                 at.add_css_class("chip")
                 at.add_css_class("numeric")
                 head.append(at)
@@ -1723,7 +1932,9 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
             vault = ((self.status or {}).get("vault") or "").rstrip("/")
             return f"{vault}/{name}" if name else vault
 
-        def view_note(self, path, into=None):
+        def view_note(self, path, into=None, at=None, play=False):
+            """Show a note. `at` is (recording, seconds) from a search hit: the
+            note then opens at that line, and with `play` the recording starts there."""
             if not path:
                 return
 
@@ -1735,9 +1946,11 @@ def run_gui(base_url, token, page=None, verbose=False, on_ready=None):
                 if target is not None and target.get_visible():
                     target.show_note(note)
                     target.present()
-                    return
-                self.note_window = NoteWindow(self, note)
-                self.note_window.present()
+                else:
+                    target = self.note_window = NoteWindow(self, note)
+                    target.present()
+                if at is not None:
+                    target.jump_to(at[0], at[1], play)
             call(lambda: api.request("/api/note", params={"path": path}), done)
 
         def open_path(self, path):

@@ -145,6 +145,7 @@ Inside the double quotes of a `config.env` value, write `\"` for a quote and `\\
 | `SESSION_SUMMARY` | `1` | Add an AI summary to session notes when a summary backend is configured |
 | `SESSION_SUMMARY_MODEL` | empty | Model for session summaries on the `openrouter` and `openai` backends; empty means the backend's usual model |
 | `SESSION_SUBJECT` | empty | Subject matter inserted into the summary prompt |
+| `SESSION_TEMPLATE` | empty | The kind of recording a summary is laid out for: `meeting`, `phone-call`, `site-visit`, `voice-memo`, `lecture`, or the name of a prompt you put in `prompts/templates/` beside `config.env`. Empty uses the general prompt. `sessions.py summarize --template NAME` and the Sessions page choose another for one summary; `sessions.py templates` lists them |
 | `SESSION_PROMPT_FILE` | empty | Custom prompt template containing `{subject}`; empty uses `prompts/session-summary.md` |
 
 Session notes work without any backend: the combined transcript and the wikilinks need no network. Only the summary uses the backend, and it sends the combined transcript text of the whole session.

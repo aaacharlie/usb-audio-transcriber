@@ -130,6 +130,9 @@ APP=~/.local/share/usb-audio-transcriber
 $PYTHON $APP/bin/sessions.py list                        # what has been written
 $PYTHON $APP/bin/sessions.py retry                       # add summaries to notes that lack one
 $PYTHON $APP/bin/sessions.py rebuild --date 2026-09-05   # forget and regenerate one day
+$PYTHON $APP/bin/sessions.py summarize --id ID --template phone-call   # lay one summary out as a phone call
+$PYTHON $APP/bin/sessions.py templates                   # the kinds of summary there are
+$PYTHON $APP/bin/sessions.py title --id ID --set "Roof estimate with Dale"   # your own title
 ```
 
 `retry` is the command to run after configuring a summary backend, or after a summary failed because the tool, the network, or the provider was down. `rebuild` regroups a day from scratch, which is how to merge a late recording into the session it belongs to; the regenerated notes are summarized again, and a day whose notes have summaries is left alone when no summary backend is usable. `summarize` and `retry` exit with status 1 when a summary failed, so the panel shows such a run as failed.

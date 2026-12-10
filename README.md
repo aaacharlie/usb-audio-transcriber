@@ -39,7 +39,7 @@ Prefer to read the code first? Clone the repository and run `./install.sh`; see 
 ## What you get
 
 - **Zero-touch workflow.** A systemd user service watches for the recorder. A cycle starts the moment the drive mounts, with a one-minute timer as the safety net. You never run a command after setup.
-- **Session notes with an executive summary.** Recordings less than 20 minutes apart become one session note: links to every transcript, one combined transcript in order, and an AI summary written from a prompt you can edit. The stitching works offline; the summary can use a tool you already pay for (Codex, Claude Code), a local Ollama model, or OpenRouter.
+- **Session notes with an executive summary.** Recordings less than 20 minutes apart become one session note: links to every transcript, one combined transcript in order, and an AI summary written from a prompt you can edit, with a title for the session and its follow-ups as checkboxes you can tick in Obsidian or in the control panel. Summaries can be laid out for a meeting, a phone call, a site visit, a voice memo or a lecture. The stitching works offline; the summary can use a tool you already pay for (Codex, Claude Code), a local Ollama model, or OpenRouter.
 - **Any folder, not only USB.** Point `WATCH_DIRS` at a Syncthing, Nextcloud, or Dropbox folder and phone voice memos are transcribed too. Files there are never deleted.
 - **Built for Obsidian.** The setup wizard finds your vault. Notes carry YAML front matter and tags, session notes use `[[wikilinks]]`, so backlinks and the graph view just work, and Obsidian Sync or Syncthing carry everything to your phone.
 - **Private by default.** Audio never leaves your computer. Optional summaries send transcript text only, and only to the backend you choose; with Ollama even that stays local.
@@ -102,7 +102,7 @@ Tips that make the summary better:
 
 - Name the subject matter precisely ("commercial real estate financing", "organic chemistry lecture", "quarterly planning meeting"). It helps the model fix misheard jargon and names.
 - Turn on speaker labels, or tell the model who was in the room, so it can attribute what was said.
-- Ask for decisions, action items, and open questions as separate sections if you want a meeting-style report. The bundled prompt already does.
+- Ask for decisions, follow-ups, and open questions as separate sections if you want a meeting-style report. The bundled prompts already do, and there is one for each kind of recording in `prompts/templates/`.
 - Use a model with a large context window so a whole day's notes fit in one request.
 
 Either way, remember that pasting a transcript into a cloud AI sends its text to that provider. Keep sensitive recordings local.

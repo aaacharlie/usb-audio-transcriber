@@ -18,7 +18,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import notify
-from llm import backend_from_config, split_windows
+from llm import GENERAL, TITLE_INSTRUCTION, backend_from_config, checkboxes, split_title, \
+    split_windows, summary_templates
 from model_profiles import artifact_path, completed_layout, gave_up, profiles_for_config
 from pipeline_config import ASSETS, ROOT, load, log, sync_directory
 
@@ -42,6 +43,9 @@ SUBJECT = CFG.get("SESSION_SUBJECT", "").strip() or "the subject matter of these
 # The bundled prompt ships with the program (ASSETS), not in the data folder.
 PROMPT_FILE = Path(CFG.get("SESSION_PROMPT_FILE", "").strip()
                    or ASSETS / "prompts" / "session-summary.md")
+# The kind of recording to summarize as ("phone-call", "site-visit", ...): a
+# prompt from prompts/templates/. Empty or "general" means the prompt above.
+TEMPLATE = CFG.get("SESSION_TEMPLATE", "").strip().lower()
 # Session notes have a lock of their own. The cycle lock is held for a whole
 # transcription, which can take an hour: a Summarize pressed meanwhile must not
 # wait for that, only for another run of this script.
@@ -72,6 +76,7 @@ def transcript_profile():
 
 FAILED_MARK = "> AI summary failed ("
 FAILED_MEMBER = "> This recording could not be transcribed"
+DATED_HEADING = "# Session - "  # the heading of a note that has no title (yet)
 # A summary that failed (the machine was offline, the service was busy) is tried
 # again by later cycles: 5 minutes after the failure, then 15, 45, and 135, at
 # most RETRY_LIMIT attempts in all. `sessions.py retry` remains for the rest.
@@ -88,8 +93,9 @@ def init_db(con):
     )
     present = {row[1] for row in con.execute("PRAGMA table_info(sessions)")}
     for name, kind in (("summary_status", "TEXT"), ("summary_attempts", "INTEGER DEFAULT 0"),
-                       ("summary_tried_at", "TEXT")):
-        if name not in present:  # databases made before automatic retries
+                       ("summary_tried_at", "TEXT"), ("title", "TEXT"),
+                       ("title_manual", "INTEGER DEFAULT 0")):
+        if name not in present:  # databases made before automatic retries, or before titles
             con.execute(f"ALTER TABLE sessions ADD COLUMN {name} {kind}")
     con.commit()
 
@@ -209,9 +215,29 @@ def llm_input(members):
     return "\n\n".join(blocks)
 
 
+def use_template(name):
+    """Summarize as another kind of recording for this run (the panel's choice)."""
+    global TEMPLATE
+    TEMPLATE = (name or "").strip().lower()
+    prompt_file()  # an unknown name is said now, not after a model was asked
+
+
+def prompt_file():
+    """The prompt this run summarizes with: the template for the kind of
+    recording that was asked for or configured, otherwise your own prompt
+    file or the general prompt."""
+    if TEMPLATE and TEMPLATE != GENERAL:
+        templates = summary_templates()
+        if TEMPLATE not in templates:
+            raise ValueError(f"there is no summary template named {TEMPLATE!r}; "
+                             f"there are: {', '.join(sorted(templates))}")
+        return templates[TEMPLATE]
+    return PROMPT_FILE
+
+
 def load_template():
-    template = PROMPT_FILE.read_text(encoding="utf-8")
-    return template.replace("{subject}", SUBJECT)
+    template = prompt_file().read_text(encoding="utf-8")
+    return template.replace("{subject}", SUBJECT) + TITLE_INSTRUCTION
 
 
 def summarize_session(text):
@@ -273,7 +299,45 @@ PLACEHOLDERS = ("> AI summary failed (", "> No AI summary", "> AI summary skippe
                 "> AI summaries are turned off")
 
 
-def summary_into(text, summary_md, model):
+def set_title(lines, title):
+    """Give a note (as a list of lines) its title, and change nothing else: in
+    the front matter as `title` and as an alias, which is how Obsidian finds a
+    note under another name than its file's; and as the heading, when the
+    heading is still one this program wrote."""
+    if not lines or lines[0] != "---" or "---" not in lines[1:]:
+        return
+    close = lines.index("---", 1)
+    quoted = json.dumps(title, ensure_ascii=False)
+    was = None
+    for index in range(1, close):
+        if lines[index].startswith("title:"):
+            was = lines[index][len("title:"):].strip()
+            lines[index] = f"title: {quoted}"
+            break
+    else:
+        lines.insert(close, f"title: {quoted}")
+        close += 1
+    for index in range(1, close):
+        if lines[index].startswith("aliases:"):
+            if was is not None and lines[index][len("aliases:"):].strip() == f"[{was}]":
+                lines[index] = f"aliases: [{quoted}]"  # ours; a list its owner wrote is left alone
+            break
+    else:
+        lines.insert(close, f"aliases: [{quoted}]")
+        close += 1
+    for index in range(close + 1, len(lines)):
+        line = lines[index]
+        if line.startswith("## "):
+            break
+        if line.startswith("# "):
+            if line.startswith(DATED_HEADING):
+                lines[index:index + 1] = [f"# {title}", "", f"*{line[len(DATED_HEADING):]}*"]
+            elif was is not None and json.dumps(line[2:], ensure_ascii=False) == was:
+                lines[index] = f"# {title}"
+            break
+
+
+def summary_into(text, summary_md, model, title=None):
     """The note `text` with a new summary, and nothing else changed: what its
     owner typed stays. The summary takes the place of the line that said why
     there was none; in a note that already has a summary it replaces what is
@@ -296,6 +360,8 @@ def summary_into(text, summary_md, model):
         if line.startswith("summary_model: "):
             lines[index] = f"summary_model: {model}"
             break
+    if title:
+        set_title(lines, title)
     return "\n".join(lines)
 
 
@@ -309,7 +375,7 @@ def unique_note_path(start):
     return note
 
 
-def render_note(members, summary_md, summary_status, ident):
+def render_note(members, summary_md, summary_status, ident, title=None):
     start = min(member["start"] for member in members)
     end = max(member["end"] for member in members)
     duration = sum(member["duration"] for member in members)
@@ -328,11 +394,13 @@ def render_note(members, summary_md, summary_status, ident):
         "tags: [session, inbox]",
         "---",
         "",
-        f"# Session - {start:%A, %B %d %Y}, {start:%H:%M} to {end:%H:%M}",
+        f"{DATED_HEADING}{start:%A, %B %d %Y}, {start:%H:%M} to {end:%H:%M}",
         "",
         "## Summary",
         "",
     ]
+    if title:
+        set_title(lines, title)
     if summary_status == "ok":
         lines += [summary_md, ""]
     elif summary_status == "failed":
@@ -384,26 +452,30 @@ def use_backend(name):
 
 
 def build_summary(members, force=False, manual=False):
-    """Return (markdown, status): ok, failed, disabled, no_backend, backfill, or empty.
+    """Return (markdown, status, title). Status is ok, failed, disabled,
+    no_backend, backfill, or empty; the title is what the model called the
+    session, or None.
 
     `force` ignores the backfill age limit; `manual` also ignores
     SESSION_SUMMARY=0, because a person asked for this one explicitly.
     """
     if BACKEND is None:
-        return None, "no_backend"
+        return None, "no_backend", None
     if not SUMMARIZE and not manual:
-        return None, "disabled"
+        return None, "disabled", None
     if not any(member["segments"] for member in members):
-        return None, "empty"  # silence or failed recordings: nothing to send to a model
+        return None, "empty", None  # silence or failed recordings: nothing to send to a model
     if not force and BACKFILL is not None:
         ended = max(member["end"] for member in members)
         if ended < datetime.now() - BACKFILL:
-            return None, "backfill"
+            return None, "backfill", None
     try:
-        return summarize_session(llm_input(members)), "ok"
+        title, summary = split_title(summarize_session(llm_input(members)))
+        # Follow-ups become checkboxes, which Obsidian shows as tasks to tick.
+        return checkboxes(summary), "ok", title
     except Exception as exc:  # network, quota, or model errors must not lose the note
         log(f"  session summary failed ({exc}) - writing the note without it")
-        return str(exc), "failed"
+        return str(exc), "failed", None
 
 
 def write_session(con, members, note=None, force=False, manual=False):
@@ -414,10 +486,16 @@ def write_session(con, members, note=None, force=False, manual=False):
         log(f"  the notes folder cannot be written ({note.parent if note is not None else VAULT}); "
             "this session note waits until it can")
         return None
-    summary_md, status = build_summary(members, force, manual)
+    summary_md, status, title = build_summary(members, force, manual)
     # Attempts count the times a model was actually asked.
-    earlier = con.execute("SELECT summary_attempts FROM sessions WHERE id=?", (ident,)).fetchone()
+    earlier = con.execute("SELECT summary_attempts, title, title_manual FROM sessions WHERE id=?",
+                          (ident,)).fetchone()
     attempts = ((earlier[0] or 0) if earlier else 0) + (1 if status in ("ok", "failed") else 0)
+    # A title its owner typed (Rename) is kept; so is the last one when the
+    # model sent none this time.
+    renamed = bool(earlier and earlier[2])
+    if earlier and (renamed or not title):
+        title = earlier[1]
     tried_at = datetime.now().isoformat(timespec="seconds")
     if status != "ok" and note is not None and note.exists():
         # A re-run that produced no summary (failed, no backend, disabled) must
@@ -440,24 +518,31 @@ def write_session(con, members, note=None, force=False, manual=False):
             # Unless the note still says a recording could not be transcribed
             # that since was: then its transcript part is out of date as well.
             if (FAILED_MEMBER in text) == any(m["status"] == "failed" for m in members):
-                fresh = summary_into(text, summary_md, SUMMARY_MODEL)
+                fresh = summary_into(text, summary_md, SUMMARY_MODEL, None if renamed else title)
         except (OSError, UnicodeDecodeError):
             fresh = None
     note = note or unique_note_path(start)
-    write_private_text(note, fresh or render_note(members, summary_md, status, ident))
+    write_private_text(note, fresh or render_note(members, summary_md, status, ident, title))
     con.execute(
         "INSERT OR REPLACE INTO sessions "
         "(id, started_at, ended_at, members, note, summarized, created_at, "
-        "summary_status, summary_attempts, summary_tried_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "summary_status, summary_attempts, summary_tried_at, title, title_manual) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (ident, start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds"),
          json.dumps([member["digest"] for member in members]), str(note),
          1 if status == "ok" else 0, datetime.now().isoformat(timespec="seconds"),
-         status, attempts, tried_at),
+         status, attempts, tried_at, title, 1 if renamed else 0),
     )
     con.commit()
-    log(f"  session note ({len(members)} recording(s), summary: {status}) -> {note.name}")
+    log(f"  session note ({len(members)} recording(s), summary: {status}) -> {note.name}"
+        + (f" ({title})" if title else ""))
     return note
+
+
+def title_of(con, note):
+    """What to call a session note in a notification: its title, or its file name."""
+    row = con.execute("SELECT title FROM sessions WHERE note=?", (str(note),)).fetchone()
+    return (row[0] if row and row[0] else None) or note.stem
 
 
 def auto(con, force=False):
@@ -479,7 +564,7 @@ def auto(con, force=False):
                     open_path=VAULT, config=CFG)
     else:
         for note in written:
-            notify.send("Session note ready", note.stem, open_path=note, config=CFG)
+            notify.send("Session note ready", title_of(con, note), open_path=note, config=CFG)
     if not written:
         log("No new sessions to write.")
     retry_due(con)
@@ -497,11 +582,11 @@ def retry_due(con, now=None):
         return []
     now = now or datetime.now()
     rows = con.execute(
-        "SELECT id, members, note, summary_attempts, summary_tried_at FROM sessions "
+        "SELECT id, members, note, summary_attempts, summary_tried_at, title_manual FROM sessions "
         "WHERE summarized=0 AND summary_status='failed' AND summary_attempts < ?",
         (RETRY_LIMIT,)).fetchall()
     summarized = []
-    for ident, members_json, note, attempts, tried_at in rows:
+    for ident, members_json, note, attempts, tried_at, renamed in rows:
         attempts = attempts or 1
         try:
             waited = now - datetime.fromisoformat(tried_at)
@@ -552,7 +637,9 @@ def retry_due(con, now=None):
         if len(members) != len(digests) or not all(m["complete"] for m in members):
             continue
         log(f"  trying the summary of {note.name} again (attempt {attempts + 1})")
-        summary_md, status = build_summary(members, force=True)
+        summary_md, status, title = build_summary(members, force=True)
+        if renamed:
+            title = None  # its owner named this session; that name stays
         stamp = datetime.now().isoformat(timespec="seconds")
         if status != "ok":
             con.execute("UPDATE sessions SET summary_attempts=?, summary_tried_at=? WHERE id=?",
@@ -580,16 +667,19 @@ def retry_due(con, now=None):
             if line == "summary_model: none":
                 lines[index] = f"summary_model: {SUMMARY_MODEL}"
                 break
+        if title:
+            set_title(lines, title)
         try:
             write_private_text(note, "\n".join(lines))
         except OSError as exc:
             log(f"  {note.name} could not be written ({exc}); the summary is tried again later")
             continue
-        con.execute("UPDATE sessions SET summarized=1, summary_status='ok' WHERE id=?", (ident,))
+        con.execute("UPDATE sessions SET summarized=1, summary_status='ok', "
+                    "title=COALESCE(?, title) WHERE id=?", (title, ident))
         con.commit()
         log(f"  summary added -> {note.name}")
         summarized.append(note)
-        notify.send("Session summary added", note.stem, open_path=note, config=CFG)
+        notify.send("Session summary added", title_of(con, note), open_path=note, config=CFG)
     return summarized
 
 
@@ -645,6 +735,30 @@ def summarize_selected(con, idents):
     if not written:
         log("No sessions were summarized.")
     return written
+
+
+def rename(con, ident, title):
+    """Give a session the title its owner chose. Later summaries keep it."""
+    title = " ".join((title or "").split())[:120]
+    if not title:
+        log("A title cannot be empty. Nothing was changed.")
+        return None
+    row = con.execute("SELECT note FROM sessions WHERE id=?", (ident,)).fetchone()
+    if not row:
+        log(f"  session {ident}: not found")
+        return None
+    note = Path(row[0])
+    try:
+        lines = note.read_text(encoding="utf-8").split("\n")
+        set_title(lines, title)
+        write_private_text(note, "\n".join(lines))
+    except (OSError, UnicodeDecodeError) as exc:
+        # The list in the panel can still show the name; the note is as it was.
+        log(f"  {note.name} could not be updated ({exc}); the title is kept for the panel only")
+    con.execute("UPDATE sessions SET title=?, title_manual=1 WHERE id=?", (title, ident))
+    con.commit()
+    log(f"  {note.name} is now titled: {title}")
+    return note
 
 
 def rebuild(con, date):
@@ -726,13 +840,14 @@ def test_backend():
 
 def list_sessions(con):
     rows = con.execute(
-        "SELECT started_at, ended_at, members, summarized, note, id FROM sessions "
+        "SELECT started_at, ended_at, members, summarized, note, id, title FROM sessions "
         "ORDER BY started_at"
     ).fetchall()
-    for started, ended, members, summarized, note, ident in rows:
+    for started, ended, members, summarized, note, ident, title in rows:
         count = len(json.loads(members))
         print(f"{started} to {ended[11:16]}  {count:2} recording(s)  "
-              f"summary: {'yes' if summarized else 'no'}  {Path(note).name}  id={ident}")
+              f"summary: {'yes' if summarized else 'no'}  {Path(note).name}  id={ident}"
+              + (f"  {title}" if title else ""))
     if not rows:
         print("No session notes yet.")
     return rows
@@ -741,14 +856,31 @@ def list_sessions(con):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", default="auto",
-                        choices=("auto", "list", "retry", "rebuild", "summarize",
-                                 "test-backend"))
+                        choices=("auto", "list", "retry", "rebuild", "summarize", "title",
+                                 "templates", "test-backend"))
     parser.add_argument("--date", help="YYYY-MM-DD, required for rebuild")
     parser.add_argument("--id", action="append", default=[], metavar="SESSION_ID",
                         help="session to summarize (repeatable); ids are in `list`")
     parser.add_argument("--backend", choices=("command", "openai", "openrouter"),
                         help="use this summary backend for this run only")
+    parser.add_argument("--template", metavar="NAME",
+                        help="summarize as this kind of recording for this run only "
+                             "(see `templates`), for example phone-call")
+    parser.add_argument("--set", dest="new_title", metavar="TITLE",
+                        help="with `title --id ID`: the session's new title")
     args = parser.parse_args(argv)
+    if args.command == "templates":
+        for name, path in summary_templates().items():
+            print(f"{name:14} {path}")
+        return 0
+    if args.command == "title" and (len(args.id) != 1 or not (args.new_title or "").strip()):
+        parser.error('title needs one --id and --set "the new title"')
+    try:
+        # --template for this run; otherwise the configured kind. A name that is
+        # no template is said at once, before a model is asked.
+        use_template(args.template if args.template is not None else CFG.get("SESSION_TEMPLATE", ""))
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.command == "rebuild":
         if not args.date:
             parser.error("rebuild needs --date YYYY-MM-DD")
@@ -795,6 +927,8 @@ def main(argv=None):
                            "summary_status='failed' AND summary_tried_at >= ?",
                            (began,)).fetchone()[0]:
                 outcome = 1
+        elif args.command == "title":
+            outcome = 0 if rename(con, args.id[0], args.new_title) is not None else 1
         elif args.command == "summarize":
             outcome = 0 if summarize_selected(con, args.id) is not None else 1
             done = {row[0] for row in con.execute("SELECT id FROM sessions WHERE summarized=1")}

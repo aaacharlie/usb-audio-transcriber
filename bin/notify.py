@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pipeline_config import has_display, load
@@ -83,6 +84,50 @@ def send(title, body, open_path=None, config=None, environ=None):
     return True
 
 
+def obsidian_vault(path):
+    """The Obsidian vault a note lives in: the nearest folder above it that
+    holds Obsidian's own `.obsidian` folder. None outside a vault."""
+    try:
+        path = Path(path).resolve()
+    except (OSError, RuntimeError):
+        return None
+    for folder in path.parents:
+        try:
+            if (folder / ".obsidian").is_dir():
+                return folder
+        except OSError:
+            return None
+    return None
+
+
+_OBSIDIAN_INSTALLED = None
+
+
+def obsidian_installed():
+    """Whether this desktop knows what to do with an obsidian:// link (the
+    Obsidian package, Flatpak or Snap registers one). Asked once per process."""
+    global _OBSIDIAN_INSTALLED
+    if _OBSIDIAN_INSTALLED is None:
+        try:
+            result = subprocess.run(["xdg-mime", "query", "default", "x-scheme-handler/obsidian"],
+                                    capture_output=True, text=True, check=False, timeout=5)
+            _OBSIDIAN_INSTALLED = bool(result.stdout.strip())
+        except (OSError, subprocess.TimeoutExpired):
+            _OBSIDIAN_INSTALLED = False
+    return _OBSIDIAN_INSTALLED
+
+
+def open_target(path):
+    """What to hand to xdg-open for a note: the note inside Obsidian when it is
+    a Markdown file in a vault and Obsidian is installed, so it opens where its
+    links and checkboxes work; otherwise the file itself, as before (a text
+    editor for a note, the file manager for a folder)."""
+    path = Path(path)
+    if path.suffix.lower() == ".md" and obsidian_vault(path) is not None and obsidian_installed():
+        return "obsidian://open?path=" + quote(str(path.resolve()), safe="")
+    return str(path)
+
+
 def wait_and_open(title, body, open_path):
     """Helper mode: show the notification, wait for a click, then open the path."""
     command = base_command(title, body) + ["--action=default=Open", "--wait"]
@@ -95,7 +140,7 @@ def wait_and_open(title, body, open_path):
     if result.stdout.strip() == "default" and open_path is not None:
         opener = shutil.which("xdg-open")
         if opener:
-            detach([opener, str(open_path)])
+            detach([opener, open_target(open_path)])
     return 0
 
 

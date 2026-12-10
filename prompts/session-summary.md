@@ -10,8 +10,11 @@ Three to six sentences on what the session was about and what came out of it.
 ## What happened, in order
 A detailed narrative that follows the chronology of the recordings. Keep the important specifics: names, numbers, dates, dollar figures, places, and terms of art.
 
-## Decisions and action items
-A bullet list. Do not invent commitments that were not made. Write "None identified" if there are none.
+## Decisions
+A bullet list of what was decided or agreed. Write "None identified" if there are none.
+
+## Follow-ups
+A checklist of what somebody now has to do, one task per line, each line starting with "- [ ] ": who does it when that is clear, what, and by when if a date was said. Do not invent commitments that were not made. Write "None identified" if there are none.
 
 ## Open questions
 Anything left unresolved or worth following up.
