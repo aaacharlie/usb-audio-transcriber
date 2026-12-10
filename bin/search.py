@@ -206,7 +206,9 @@ def main(argv=None):
 
     if args.since:
         try:
-            datetime.strptime(args.since, "%Y-%m-%d")
+            # Dates are compared as text further on, so "2026-12-8" has to
+            # become "2026-12-08" or everything from the 8th on is left out.
+            args.since = datetime.strptime(args.since.strip(), "%Y-%m-%d").strftime("%Y-%m-%d")
         except ValueError:
             parser.error("--since takes a date as YYYY-MM-DD")
     STATE_DB.parent.mkdir(parents=True, exist_ok=True)
@@ -237,5 +239,18 @@ def main(argv=None):
     return 0 if hits else 1
 
 
+def quiet_pipe(run):
+    """Run an entry point whose output may be piped into `head`: the reader
+    leaving early is not an error and gets no traceback."""
+    import os
+    try:
+        code = run()
+        sys.stdout.flush()
+        return code
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(quiet_pipe(main))

@@ -187,3 +187,38 @@ def cache_path_for(profile, cache_root=None):
     if cache_root is None:
         cache_root = hub_cache_root()
     return Path(cache_root) / f"models--{profile.cache_repo.replace('/', '--')}"
+
+
+def decoding_options(profile):
+    """Options a model needs beyond the ones every model gets.
+
+    A distilled model is told not to read each 30-second window in the light
+    of the text before it. With that conditioning left on, distil-large-v3
+    repeated whole phrases on long recordings and one run took five times as
+    long; measured on an hour of long-form speech, word errors fell from 4.1%
+    to 2.5% and from 3.2% to 2.5% with it off, and the repeats went away. It
+    is also what faster-whisper's own instructions use for these models. The
+    full-size models gained too little to change what they have always done."""
+    if "distil" in profile.model_id.lower():
+        return {"condition_on_previous_text": False}
+    return {}
+
+
+# The language codes Whisper accepts (faster_whisper.tokenizer._LANGUAGE_CODES).
+# Kept here so the doctor and the panel can refuse a wrong one without loading
+# the transcription libraries; a test compares the two lists.
+LANGUAGE_CODES = frozenset("""
+af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr gl gu ha haw he hi
+hr ht hu hy id is it ja jw ka kk km kn ko la lb ln lo lt lv mg mi mk ml mn mr ms mt my ne nl nn no
+oc pa pl ps pt ro ru sa sd si sk sl sn so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo
+zh yue
+""".split())
+
+
+def language_problem(value):
+    """Why a WHISPER_LANG cannot be used, or None. Empty means "detect it"."""
+    code = (value or "").strip().lower()
+    if not code or code in LANGUAGE_CODES:
+        return None
+    return (f"WHISPER_LANG={value.strip()!r} is not a language code Whisper knows: write a "
+            "two-letter code such as en, es or de, or leave it empty to detect the language")

@@ -454,6 +454,79 @@ class PanelServerTests(unittest.TestCase):
             {"title": "2026-09-05 0930 transcript", "audio": str(audio)},
             {"title": "", "audio": None}], "one entry per recording of the session, in order")
 
+    def test_a_connection_that_sends_nothing_is_dropped(self):
+        import socket
+        self.assertEqual(self.panel.Handler.timeout, 30)
+        with mock.patch.object(self.panel.Handler, "timeout", 0.3):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as idle:
+                started = time.monotonic()
+                self.assertEqual(idle.recv(1), b"", "the server hangs up; it does not wait for ever")
+                self.assertLess(time.monotonic() - started, 4)
+        self.assertEqual(self.request("/health", token=False)[0], 200)
+
+    def test_a_player_that_stops_reading_ends_the_stream_quietly(self):
+        audio, _note, _session = self.audio_fixture()
+
+        class Stalled:
+            def write(self, _chunk):
+                raise TimeoutError("timed out")
+
+        handler = self.panel.Handler.__new__(self.panel.Handler)
+        handler.headers = {}
+        handler.wfile = Stalled()
+        handler.close_connection = False
+        with mock.patch.object(handler, "send_response"), mock.patch.object(handler, "send_header"), \
+                mock.patch.object(handler, "end_headers"):
+            self.assertIsNone(handler.send_audio(audio))
+        self.assertTrue(handler.close_connection, "half a file was sent: this connection cannot be reused")
+
+    def test_the_page_builds_play_links_without_pattern_surprises(self):
+        page = (ROOT / "panel" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('.replace(stamp, () => `<a class="ts"', page,
+                      'a replacement string would read "$&" and "$$" in a file name as patterns')
+        self.assertIn("delete player.dataset.audio;", page,
+                      "after a failed load the next click must load the recording again")
+
+    def test_a_note_renamed_in_the_notes_app_is_not_offered_as_a_link(self):
+        _audio, note = self.fx.add_recording()
+        self.assertEqual(json.loads(self.request("/api/recordings")[1])[0]["note"], str(note))
+        note.rename(note.with_name("Call with the roofer.md"))
+        item = json.loads(self.request("/api/recordings")[1])[0]
+        self.assertEqual((item["note"], item["note_name"], item["note_missing"], item["complete"]),
+                         (None, None, True, True))
+        status, body, _ = self.request("/api/note?path=" + urllib.parse.quote(str(note)))
+        self.assertEqual(status, 404)
+        self.assertIn("renamed or deleted", json.loads(body)["error"])
+        status, body, _ = self.request("/api/note?path=/etc/passwd")
+        self.assertEqual(status, 403, "a path outside the notes folder is still simply refused")
+        status, _body, _ = self.request("/api/note?path=" + urllib.parse.quote(str(self.fx.vault / "x.txt")))
+        self.assertEqual(status, 403)
+
+    def test_a_folder_that_cannot_be_used_is_refused_on_save(self):
+        blocker = self.fx.root / "a-file"
+        blocker.write_text("x", encoding="utf-8")
+        before = self.fx.config_path.read_text(encoding="utf-8")
+        for key in ("VAULT_DIR", "ARCHIVE_DIR", "QUEUE_DIR", "STATE_DB"):
+            status, body, _ = self.request("/api/config", "POST", {"values": {key: str(blocker / "sub" / "x")}})
+            self.assertEqual(status, 400, key)
+            self.assertIn(key, " ".join(json.loads(body)["failures"]))
+        self.assertEqual(self.fx.config_path.read_text(encoding="utf-8"), before)
+        fine = self.fx.root / "new" / "notes"
+        status, _body, _ = self.request("/api/config", "POST", {"values": {"VAULT_DIR": str(fine)}})
+        self.assertEqual(status, 200, "a folder that does not exist yet but can be made is fine")
+        # A folder that was already unusable does not block saving something else.
+        self.fx.config_path.write_text(before.replace(str(self.fx.vault), str(blocker / "v")), encoding="utf-8")
+        status, _body, _ = self.request("/api/config", "POST", {"values": {"SESSION_SUBJECT": "roofing"}})
+        self.assertEqual(status, 200)
+
+    def test_a_single_custom_model_is_named_on_home(self):
+        self.assertEqual(json.loads(self.request("/api/status")[1])["profile"], "fast")
+        text = self.fx.config_path.read_text(encoding="utf-8")
+        self.fx.config_path.write_text(
+            text.replace('WHISPER_MODEL_PROFILE="fast"', 'WHISPER_MODEL_PROFILE=""') + 'WHISPER_MODEL="tiny"\n',
+            encoding="utf-8")
+        self.assertEqual(json.loads(self.request("/api/status")[1])["profile"], "custom (tiny)")
+
     def test_a_stale_audio_line_falls_back_to_the_completion_marker(self):
         audio, note, _session = self.audio_fixture()
         note.write_text("---\ntype: transcript\naudio: /old/place/rec1.wav\n---\n", encoding="utf-8")
@@ -619,6 +692,43 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(command[:2], ["/usr/bin/brave-browser", f"--app={url}"])
         with mock.patch.object(panel.shutil, "which", return_value=None):
             self.assertIsNone(panel.app_window_command(url), "no such browser: fall back to a tab")
+
+    def test_jobs_run_with_the_installations_python_not_the_one_that_typed_the_command(self):
+        panel = load_panel()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            venv = root / "venv" / "bin" / "python"
+            venv.parent.mkdir(parents=True)
+            with mock.patch.object(panel, "ROOT", root), mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("USB_AUDIO_TRANSCRIBER_PYTHON", None)
+                self.assertEqual(panel.pipeline_python(), sys.executable, "no venv: pipx, or a checkout")
+                venv.write_text("#!/bin/sh\n", encoding="utf-8")
+                venv.chmod(0o755)
+                self.assertEqual(panel.pipeline_python(), str(venv))
+                other = root / "pipx-python"
+                other.write_text("#!/bin/sh\n", encoding="utf-8")
+                other.chmod(0o755)
+                with mock.patch.dict(os.environ, {"USB_AUDIO_TRANSCRIBER_PYTHON": str(other)}):
+                    self.assertEqual(panel.pipeline_python(), str(other))
+                with mock.patch.dict(os.environ, {"USB_AUDIO_TRANSCRIBER_PYTHON": str(root / "gone")}):
+                    self.assertEqual(panel.pipeline_python(), str(venv))
+
+    def test_a_port_that_is_taken_is_said_in_one_line(self):
+        import io
+        import socket
+        panel = load_panel()
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen(1)
+            port = busy.getsockname()[1]
+            errors = io.StringIO()
+            with mock.patch.object(panel, "bind_settings", return_value=("127.0.0.1", port)), \
+                    mock.patch.object(panel, "TOKEN_FILE", Path(tempfile.gettempdir()) / "unused-token"), \
+                    mock.patch("sys.stderr", errors):
+                self.assertEqual(panel.serve([]), 1)
+        self.assertIn(f"Port {port}", errors.getvalue())
+        self.assertIn("PANEL_PORT", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
 
     def test_private_link_carries_the_token(self):
         panel = load_panel()

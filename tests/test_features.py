@@ -83,6 +83,18 @@ class VocabularyAndThreadsTests(unittest.TestCase):
         self.assertNotIn("hotwords", self.run_with()["transcribe"])
         self.assertNotIn("hotwords", self.run_with(WHISPER_VOCABULARY="   ")["transcribe"])
 
+    def test_the_distilled_model_does_not_carry_text_over_between_windows(self):
+        # With it carried over, distil-large-v3 repeated phrases on long recordings.
+        self.assertIs(self.run_with(WHISPER_MODEL_PROFILE="fast")["transcribe"]["condition_on_previous_text"],
+                      False)
+        for profile in ("turbo", "accurate"):
+            self.assertNotIn("condition_on_previous_text",
+                             self.run_with(WHISPER_MODEL_PROFILE=profile)["transcribe"], profile)
+        custom = self.run_with(WHISPER_MODEL_PROFILE="", WHISPER_MODEL="distil-small.en")["transcribe"]
+        self.assertIs(custom["condition_on_previous_text"], False)
+        benchmark = (ROOT / "bin" / "benchmark-models.py").read_text(encoding="utf-8")
+        self.assertIn("**decoding_options(profile)", benchmark, "the benchmark measures what the pipeline runs")
+
     def test_the_thread_setting_caps_the_processor_use(self):
         self.assertEqual(self.run_with(WHISPER_THREADS="2")["model"]["cpu_threads"], 2)
 

@@ -12,7 +12,6 @@ from pipeline_config import has_display, load, read_progress
 
 POLL_SECONDS = 1
 STARTUP_TIMEOUT = 8
-RETRY_TIMEOUT = 15 * 60  # how long to wait for a model to load after a failed cycle
 STALE_TIMEOUT = 20 * 60
 # Phases that legitimately say nothing for a long time: the first model
 # download, and speaker labelling of a long recording on a processor.
@@ -44,7 +43,8 @@ def message(state):
     current = state.get("current_file")
     lines = [phase]
     if detected:
-        lines.append(f"USB: {detected} audio file(s) detected; {imported} new")
+        # Not "USB": a watched folder (phone memos) is counted here as well.
+        lines.append(f"Found: {detected} audio file(s); {imported} new")
     if total:
         lines.append(f"Files: {completed}/{total} complete")
     if current:
@@ -101,7 +101,9 @@ def main():
     state = read_progress()
     while not worth_opening(state):
         waited = time.monotonic() - started
-        if waited >= (RETRY_TIMEOUT if still_trying(state) else STARTUP_TIMEOUT):
+        # After a failed cycle the next one may be downloading a model for
+        # longer than any short wait: as patient as a quiet phase is allowed to be.
+        if waited >= (QUIET_TIMEOUT if still_trying(state) else STARTUP_TIMEOUT):
             return 0
         time.sleep(POLL_SECONDS)
         state = read_progress()

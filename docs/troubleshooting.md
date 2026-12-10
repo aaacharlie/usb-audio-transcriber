@@ -136,7 +136,7 @@ The desktop matches a running window to its menu entry by name, and versions bef
 
 ## Clicking a time in a note does not play the recording
 
-- In the desktop window, playback needs GStreamer: `sudo apt install libgtk-4-media-gstreamer gstreamer1.0-plugins-good`. The window says so when it is missing. The web page (`panel.py open --web`) plays without it.
+- In the desktop window, playback needs GStreamer: `sudo apt install libgtk-4-media-gstreamer gstreamer1.0-plugins-good`. The window says so when it is missing. An m4a (AAC) recording also needs a decoder those two packages do not bring: `sudo apt install gstreamer1.0-libav`; the window names the missing decoder when that is the cause. The web page (`panel.py open --web`) plays without it.
 - The time is a link only where the panel knows the recording: a transcript note, or a section of a session note. A recording whose archived audio was deleted cannot be played.
 - A phone's browser may not play a compressed (`.opus`) recording; current Chrome and Firefox do.
 
@@ -171,6 +171,7 @@ The desktop matches a running window to its menu entry by name, and versions bef
 - Run `sessions.py test-backend`. It sends a one-word prompt through the configured backend and prints the reply or the error.
 - `command` backend: the command runs through `bash -c` under the background service, whose `PATH` may not include tools installed in your home folder; use the full path (`which codex` in a terminal shows it). The tool must be signed in already; the log line `session summary failed` carries the last line of its error output. Raise `SUMMARY_COMMAND_TIMEOUT` for slow tools.
 - `openai` backend: check that the server is running (`ollama list`) and that `LLM_MODEL` names a pulled model.
+- Ollama summaries that only cover the end of a long session: Ollama dropped most of the transcript. See "Ollama and long recordings" in [configuration.md](configuration.md).
 
 ## OpenRouter summarization fails
 

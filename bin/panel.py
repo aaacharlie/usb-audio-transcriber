@@ -14,6 +14,7 @@ this machine only unless PANEL_BIND says otherwise, and every request needs
 the private token created at first start.
 """
 import argparse
+import errno
 import json
 import os
 import secrets
@@ -41,7 +42,20 @@ from pipeline_config import ASSETS, ROOT, has_line_break, lines_of, load, log, \
 
 CFG_PATH = ROOT / "config.env"
 BIN = Path(__file__).resolve().parent
-PYTHON = sys.executable
+
+
+def pipeline_python():
+    """The interpreter that has the pipeline's packages. `panel.py open` typed
+    as the installer prints it runs under the system's python3; a server it
+    started, and every job that server ran, then found no faster-whisper."""
+    named = os.environ.get("USB_AUDIO_TRANSCRIBER_PYTHON", "")
+    for candidate in (named, str(ROOT / "venv" / "bin" / "python")):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return sys.executable
+
+
+PYTHON = pipeline_python()
 PAGE = ASSETS / "panel" / "index.html"
 NONCE_LIFETIME = 60  # seconds a one-time browser link stays valid
 TOKEN_FILE = ROOT / "var" / "state" / "panel-token"
@@ -273,7 +287,17 @@ def save_config(updates):
     shutil.copy2(CFG_PATH, trial)
     try:
         setup_module.write_config(trial, cleaned)
-        failures = doctor_module.check_config(load(trial))
+        trial_config = load(trial)
+        failures = doctor_module.check_config(trial_config)
+        # A folder that was just typed must be one the pipeline can use: the
+        # doctor fails it, and so would every cycle from then on.
+        for key in sorted(set(cleaned) & set(doctor_module.PATH_SETTINGS)):
+            value = trial_config.get(key, "").strip()
+            parent = doctor_module.writable_parent(value, is_file=key == "STATE_DB") if value else None
+            if value and (parent is None or not parent.is_dir()
+                          or not os.access(parent, os.W_OK | os.X_OK)):
+                failures.append(f"{key}: {value} cannot be created or written "
+                                f"(checked {parent or 'no existing parent folder'})")
     finally:
         trial.unlink(missing_ok=True)
     if failures:
@@ -469,7 +493,9 @@ def status():
         "compress_days": config.get("ARCHIVE_COMPRESS_DAYS", "").strip(),
         "summaries": {"backend": backend, "ready": ready,
                       "subject": config.get("SESSION_SUBJECT", "")},
-        "profile": config.get("WHISPER_MODEL_PROFILE", "fast"),
+        # Empty means the single model named by WHISPER_MODEL.
+        "profile": config.get("WHISPER_MODEL_PROFILE", "fast").strip()
+        or f"custom ({profiles_for_config(config)[-1].model_id})",
         "vault": config["VAULT_DIR"],
         "config_path": str(CFG_PATH),
         "now": datetime.now().isoformat(timespec="seconds"),
@@ -547,10 +573,14 @@ def recordings(limit=40):
                                   .read_text(encoding="utf-8")).get("note")
             except (OSError, json.JSONDecodeError):
                 note = None
+        # Renamed or deleted in the notes app: no link that leads nowhere.
+        note_missing = bool(note) and not Path(note).is_file()
+        if note_missing:
+            note = None
         # Set aside after repeated failures: shown as failed, not as forever waiting.
         failure = None if complete else gave_up(audio)
         items.append({"name": row["orig_name"], "audio": str(audio), "imported_at": row["imported_at"],
-                      "complete": complete, "note": note,
+                      "complete": complete, "note": note, "note_missing": note_missing,
                       "failed": (failure.get("error") or "failed") if failure else None,
                       "note_name": Path(note).stem if note else None})
     return items
@@ -573,6 +603,18 @@ def allowed_path(candidate):
     if target.suffix.lower() not in ALLOWED_NOTE_SUFFIXES or not target.is_file():
         return None
     return target
+
+
+def missing_note(candidate):
+    """Whether the path names a note inside the notes folder that is not there:
+    said plainly, where "not a note of this pipeline" reads like a refusal."""
+    try:
+        target = Path(candidate).expanduser().resolve()
+        vault = Path(load()["VAULT_DIR"]).resolve()
+    except (OSError, RuntimeError, KeyError):
+        return False
+    return (target.suffix.lower() == ".md" and vault in target.parents
+            and not target.exists())
 
 
 def known_note(target, config=None):
@@ -938,6 +980,10 @@ def bind_settings(config=None):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "usb-audio-transcriber-panel"
+    # A connection that sends nothing, or stops reading, is dropped after this
+    # many seconds. Without it each one held a thread and a file descriptor for
+    # ever, and enough of them (no private link needed) stopped the panel.
+    timeout = 30
 
     def log_message(self, format, *args):  # keep the journal quiet
         pass
@@ -983,6 +1029,10 @@ class Handler(BaseHTTPRequestHandler):
                     remaining -= len(chunk)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the player stopped or jumped elsewhere
+        except TimeoutError:
+            # A paused player stops reading. The rest was promised and not
+            # sent, so the connection ends here; the player asks again.
+            self.close_connection = True
         return None
 
     def send_page(self, html, status=HTTPStatus.OK, cookie=None):
@@ -1070,8 +1120,13 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/recordings":
                 return self.send_json(recordings())
             if url.path == "/api/note":
-                target = allowed_path(params.get("path", [""])[0])
+                asked = params.get("path", [""])[0]
+                target = allowed_path(asked)
                 if target is None or target.is_dir():
+                    if missing_note(asked):
+                        return self.send_json(
+                            {"error": "this note is no longer in the notes folder (renamed or deleted?)"},
+                            HTTPStatus.NOT_FOUND)
                     return self.send_json({"error": "that file is not a note of this pipeline"},
                                           HTTPStatus.FORBIDDEN)
                 text = target.read_text(encoding="utf-8")
@@ -1222,7 +1277,15 @@ def is_up(port, host="127.0.0.1"):
 
 def serve(argv):
     host, port = bind_settings()
-    server = make_server(host, port)
+    try:
+        server = make_server(host, port)
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        print(f"Port {port} on {host} is already in use by another program. Set PANEL_PORT "
+              "in config.env to a free port (for example 8766) and start the panel again.",
+              file=sys.stderr)
+        return 1
     log(f"Panel listening on http://{host}:{port}/ (private link: panel.py url)")
     try:
         server.serve_forever()

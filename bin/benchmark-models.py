@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from model_profiles import artifact_path, profiles_for
+from model_profiles import artifact_path, decoding_options, profiles_for
 
 
 def default_output_dir(audio):
@@ -52,7 +52,7 @@ def main():
                              compute_type=args.compute_type,
                              cpu_threads=os.cpu_count() or 8)
         started = time.time()
-        kwargs = {"language": args.language or None, "beam_size": 5}
+        kwargs = {"language": args.language or None, "beam_size": 5, **decoding_options(profile)}
         if not args.no_vad:
             kwargs.update(vad_filter=True,
                           vad_parameters={"min_silence_duration_ms": 1200})

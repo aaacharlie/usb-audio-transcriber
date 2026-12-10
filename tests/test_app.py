@@ -106,6 +106,19 @@ class NoteParsingTests(unittest.TestCase):
         self.assertEqual(find("Overview", sections, 0), (None, False), "an ordinary heading changes nothing")
         self.assertEqual(find("09:00 - anything", [], 0), (None, False))
 
+    def test_a_playback_failure_names_its_own_remedy(self):
+        say = self.app.playback_problem
+        no_player = say("GTK could not find a media module. Check your installation.")
+        self.assertIn("libgtk-4-media-gstreamer", no_player)
+        codec = say("Your GStreamer installation is missing a plug-in.\nMissing decoder: MPEG-4 AAC "
+                    "(audio/mpeg, mpegversion=(int)4)")
+        self.assertIn("gstreamer1.0-libav", codec)
+        self.assertNotIn("libgtk-4-media-gstreamer", codec, "that is installed; the decoder is not")
+        self.assertEqual(say("Could not open resource\nfor reading."),
+                         "Cannot play this recording: Could not open resource for reading.")
+        self.assertEqual(say(""), "Cannot play this recording.")
+        self.assertLessEqual(len(say("x" * 900)), 200)
+
     def test_the_archive_line_says_size_count_and_policy(self):
         text = self.app.archive_text
         self.assertEqual(text({}), "measuring…")

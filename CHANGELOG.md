@@ -4,6 +4,78 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-10
+
+A new look for the control panel, one change to how the fast model is run, and the results of a second independent review: three reviewers and a hands-on tester went through 1.3.1, and every defect below was reproduced before it was fixed.
+
+### Changed
+
+- **The control panel has a new look**, in the desktop window and on the web page alike, taken from the app icon: a navy band on Home that says what the pipeline is doing, amber for the one main action on each page, blue for links and progress. Home shows the counts as cards and the most recent recordings with a link to each transcript. States are a coloured dot and a word; a recording that failed shows its reason and a Retry button in its own row. Dark mode has its own palette, and the web page works on a phone with the tabs along the bottom. No setting, button or page was removed.
+- **The `fast` model no longer repeats itself on long recordings.** Distilled models are now run without carrying the previous half-minute's text into the next (`condition_on_previous_text=False`, which is also what faster-whisper's instructions use for them). Measured on an hour of long-form speech with this program's settings, word errors fell from 4.1% to 2.5% and from 3.2% to 2.5%, repeated phrases went from 86 words to none, and both sets ran faster (by a third on one and three times on the other, on a shared test machine). `turbo` and `accurate` are unchanged. The benchmark tool uses the same option.
+- The newer `distil-large-v3.5` was tested as a replacement for `fast` and is **not** adopted: with this program's settings it dropped whole passages (21.6% and 38.1% word errors on the same two sets).
+- `sessions.py summarize`, `sessions.py retry` and the Summarize buttons change only the Summary section of a note that already exists. Before, they wrote the whole note again and whatever had been typed into it was lost, although the documentation said otherwise. A note that no longer has its Summary and Recordings headings is still written afresh.
+
+### Fixed
+
+Compressing old recordings (`ARCHIVE_COMPRESS_DAYS`):
+
+- A cycle that started while "Compress old recordings" was running deleted the half-made copy, and the recording was then marked as final and never compressed. The half-made copy has a name of its own now (`.compressing`), which only housekeeping removes.
+- A conversion that failed because of the machine (a full disk, a read-only archive, an ffmpeg without Opus) was remembered for ever as "kept", so the feature gave up exactly when the disk was full. Such a recording is tried again a day later, or at once with `--now`; recordings an earlier version gave up on this way get another try. On a full or read-only disk the run stops and comes back in an hour, where it used to crash or re-encode the same file every minute.
+- A recording with a picture or a second sound track (a phone video added to `AUDIO_EXTS`, a multi-track file) lost them: the original was deleted and one audio track survived. Such files are now left as they are.
+- With the archive behind a symlink, the transcript note's `audio:` line kept naming the deleted original.
+- A run that was killed between putting the compressed file in place and finishing was only completed when the next scheduled run came round, up to a day later; until then the recording showed as not transcribed and was missing from search. It is now completed by the next cycle, whatever the schedule and even with compression since turned off.
+
+Session notes and summaries:
+
+- The automatic retry of a failed summary read the note, asked the model, and wrote back what it had read: anything typed into the note while the model was answering was lost. The note is read again when the answer arrives.
+- With a notes folder that could not be written, a due retry asked the model again on every one-minute cycle, without limit; with OpenRouter that is paid for each time. The folder is tested before a model is asked, and an attempt counts even when the note cannot be saved.
+- A note that could not be read when its retry came due (a notes folder on a drive that was away) lost all its remaining attempts without a line in the log. It now waits; only a note that was renamed, removed or edited is given up, and the log says so.
+- `sessions.py rebuild --date 2026-12-0` rebuilt every day from the 1st to the 9th, summaries included; `2026-12-1` did nothing. The date must be one real date, and `2026-12-1` means the 1st.
+- Rebuilding a day right after `transcribe.py --redo` deleted its summarized note and brought it back without a summary. Rebuild now waits until the recording has been transcribed again.
+
+Transcription and the cycle:
+
+- A `WHISPER_LANG` that Whisper does not know ("English", "en-US", "auto") failed every recording in turn, set each aside for a day, and wrote session notes saying they could not be transcribed. It is now the setting's failure: one notification, no recording charged, and the doctor and the panel's Save refuse the value. `EN` is read as `en`.
+- A notes folder or archive that could not be written sent the "Transcription failed" notification every minute, because the error names a temporary file whose name changes each time. Once, then every six hours, as intended.
+- A failure in the import, the session notes or the search index (a `config.env` that was moved or saved in the wrong encoding, a mistyped `SESSION_GAP_MIN`) left only a traceback in the log: nothing was imported or written, every minute, and nothing said so. These steps are now reported like a failed transcription: one notification, and the reason on the panel's Home page (`bin/report-failure.py`).
+- After one failed cycle, the progress window gave up waiting after 15 minutes, so a longer model download ran without a window.
+- A file whose name was too long for the archive (about 230 characters and up) was skipped on every cycle with only a log line. The name is shortened.
+- When a recording that had been set aside is transcribed after all, the log says how to refresh a session note that still reports it as failed (Summarize, or `sessions.py rebuild --date`).
+
+The control panel:
+
+- Any device that could reach the panel could stop it for everyone, without the private link: a connection that sent nothing was never closed, and enough of them used up the server. An idle connection is dropped after 30 seconds.
+- `bin/panel.py open`, typed as the installer prints it, started the panel server with the system's Python, so every button in that panel failed for want of faster-whisper. The server and its jobs now use the installation's own Python.
+- Save accepted a notes or archive folder that could never be created, and every cycle failed from then on. Save now refuses it, as the documentation said it did.
+- Desktop window: without GTK's media module, clicking a time showed a dead player bar and no message. An m4a recording, which needs a decoder the recommended packages do not include, got advice to install what was already installed; the message now names the missing decoder and `gstreamer1.0-libav`.
+- Web page: after one failed load (the panel restarting, a phone briefly off Wi-Fi) that recording could not be played again until the page was reloaded. A recording whose name contains `$$` or `$&` got a wrong play link.
+- A transcript note renamed or deleted in the notes app was still offered as a link, and opening it answered "that file is not a note of this pipeline". The Recordings list says "note moved or deleted", and the answer says what happened.
+- A single custom model (`WHISPER_MODEL` with an empty profile) showed as a blank Profile on Home.
+- A panel port that is already taken gives one line that names `PANEL_PORT`, not a traceback.
+
+Smaller things:
+
+- `search.py --since 2026-12-8` answered "No matches" where `2026-12-08` found them.
+- Output piped into `head` (`search.py`, `usb-audio-transcriber --help`) ended in a BrokenPipeError traceback.
+- `usb-audio-transcriber --help` did not list `transcribe` and `housekeeping`.
+- The progress window said "USB: 4 audio file(s) detected" for files from a watched folder.
+- README: where `uninstall.sh` is after the one-line installer.
+
+### Added
+
+- The doctor warns when summaries go to Ollama: by default Ollama reads only about 4,000 tokens of a prompt and silently drops the rest, so a long session is summarized from its last minutes. `docs/configuration.md` ("Ollama and long recordings") says how to raise the limit. This is from Ollama's documentation and source; it was not reproduced here.
+
+### Tests
+
+- 41 new tests, 365 to 406. For the fixes with a code path of their own, the test was checked to fail with the fix undone. The playback fixes were confirmed in a real Chromium and in the GTK window with the reviewers' own reproductions.
+
+### Known and not fixed here
+
+- The transcript note's `audio:` and `time:` lines are not quoted, so a file name containing ` #` or `: ` gives front matter a strict YAML reader rejects. The program itself reads it correctly.
+- Notes from a watched folder say `source: recorder`.
+- Speaker labels still do not work on a fresh install (#29). The way forward is pyannote.audio 4 with its `community-1` pipeline, or an ONNX engine that needs no account; both were tried on this machine and are described in the review notes.
+
+
 ## [1.3.1] - 2026-12-09
 
 Two entries from the review backlog (#26) that turned out to share one cause: `config.env` was read once, when each script was loaded. Thanks to @hamids-ai-automations, who diagnosed the shared cause, proposed the `configure()` approach used here, and pointed out that the unprotected fixes below were worth pinning first.

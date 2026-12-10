@@ -160,6 +160,26 @@ class DuplicatePurgeTests(unittest.TestCase):
             self.assertEqual(len(list((root / "queue").iterdir())), 1)
 
 
+class LongNameTests(unittest.TestCase):
+    def test_a_name_too_long_for_the_archive_is_shortened_not_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ingest = load_ingest({"ARCHIVE_DIR": str(root / "archive"), "QUEUE_DIR": str(root / "queue"),
+                                  "STATE_DB": str(root / "state.sqlite"), "AUDIO_EXTS": "wav"})
+            source = root / ("L" * 240 + ".WAV")
+            source.write_bytes(b"audio")
+            destination = ingest.archive_path_for(source)
+            longest = destination.name + ".accurate.complete.json"
+            self.assertLessEqual(len(longest.encode("utf-8")), 255)
+            (destination.parent / longest).write_text("fits", encoding="utf-8")
+            self.assertTrue(destination.name.endswith(".wav"))
+            self.assertIn("L" * 100, destination.name, "still recognisable")
+            self.assertEqual(ingest.archive_stem("memo"), "memo")
+            accents = ingest.archive_stem("é" * 200)
+            self.assertLessEqual(len(accents.encode("utf-8")), ingest.STEM_BYTES)
+            self.assertEqual(set(accents), {"é"}, "never cut in the middle of a letter")
+
+
 class DuplicateRepairTests(unittest.TestCase):
     def test_untranscribed_duplicate_with_lost_archive_is_rearchived_and_requeued(self):
         with tempfile.TemporaryDirectory() as directory:

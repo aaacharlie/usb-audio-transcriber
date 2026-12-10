@@ -302,6 +302,33 @@ class SessionsWithAFailedRecordingTests(unittest.TestCase):
             self.assertIn("could not be transcribed (RuntimeError: Invalid data)", text)
             self.assertIn("Budget review.", text)
 
+    def test_summarize_refreshes_a_note_whose_failed_recording_was_transcribed_since(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory), SUMMARY_BACKEND="openrouter", OPENROUTER_API_KEY="k")
+            fixture.recording(at(9, 10), 10, text="Budget review.")
+            broken = fixture.recording(at(9, 25), 5, complete=False, queued=True)
+            model_profiles.failure_path(broken).write_text(json.dumps({
+                "attempts": model_profiles.MAX_ATTEMPTS, "error": "RuntimeError: Invalid data",
+                "at": datetime.now().isoformat(timespec="seconds")}), encoding="utf-8")
+            module = load_sessions(fixture.config)
+            with mock.patch.object(module, "call_llm", return_value="Half the story."):
+                note = fixture.run(module)[0]
+            self.assertIn("could not be transcribed", note.read_text(encoding="utf-8"))
+
+            # The daily retry succeeds: the recording is transcribed after all.
+            model_profiles.failure_path(broken).unlink()
+            (fixture.queue / broken.name).unlink()
+            fixture.finish(broken, at(9, 25), 5, text="The roof estimate is four thousand.")
+            ident = fixture.rows()[0][0]
+            with mock.patch.object(module, "call_llm", return_value="The whole story."):
+                fixture.run(module, "summarize_selected", idents=[ident])
+
+            text = note.read_text(encoding="utf-8")
+            self.assertIn("The whole story.", text)
+            self.assertIn("The roof estimate is four thousand.", text,
+                          "its transcript belongs in the note the summary was made from")
+            self.assertNotIn("could not be transcribed", text)
+
     def test_a_recording_that_failed_once_still_holds_the_session(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Fixture(Path(directory))
@@ -456,6 +483,83 @@ class SummaryRetryTests(unittest.TestCase):
         self.assertIn("summary_model: openrouter:", text)
         self.assertNotIn("summary_model: none", text)
 
+    def test_what_is_typed_while_the_model_is_answering_survives_too(self):
+        with mock.patch.object(self.module, "call_llm", side_effect=OSError("offline")):
+            note = self.fixture.run(self.module)[0]
+        self.age_last_attempt(6)
+
+        def slow_model(*_args, **_kwargs):
+            # The owner saves an edit in Obsidian while the model is still writing.
+            text = note.read_text(encoding="utf-8")
+            note.write_text(text.replace("## Recordings", "Call Dana back before Friday.\n\n## Recordings"),
+                            encoding="utf-8")
+            return "Back online."
+
+        with mock.patch.object(self.module, "call_llm", side_effect=slow_model):
+            self.fixture.run(self.module)
+        text = note.read_text(encoding="utf-8")
+        self.assertIn("Back online.", text)
+        self.assertIn("Call Dana back before Friday.", text)
+
+    def test_a_notes_folder_that_cannot_be_written_is_not_paid_for_every_minute(self):
+        with mock.patch.object(self.module, "call_llm", side_effect=OSError("offline")):
+            self.fixture.run(self.module)
+        self.age_last_attempt(6)
+        with mock.patch.object(self.module, "call_llm", return_value="Paid for.") as llm:
+            with mock.patch.object(self.module, "writable", return_value=False):
+                for _minute in range(3):
+                    self.fixture.run(self.module)
+            llm.assert_not_called()
+            self.assertEqual(self.state()[:3], (0, "failed", 1), "no attempt was spent")
+            # Writable in the probe but not when the summary arrives (the disk filled up).
+            self.age_last_attempt(6)
+            with mock.patch.object(self.module, "write_private_text", side_effect=OSError("disk full")):
+                for _minute in range(3):
+                    self.fixture.run(self.module)
+            self.assertEqual(llm.call_count, 1, "the attempt counts, so the wait applies")
+            self.assertEqual(self.state()[:3], (0, "failed", 2))
+
+    def test_a_new_session_is_not_summarized_into_a_folder_that_cannot_be_written(self):
+        self.fixture.recording(at(15, 0), 20)
+        with mock.patch.object(self.module, "call_llm", return_value="Paid for.") as llm, \
+                mock.patch.object(self.module, "writable", return_value=False):
+            self.assertEqual(self.fixture.run(self.module), [])
+        llm.assert_not_called()
+        self.assertTrue(self.module.writable(self.fixture.vault))
+        self.assertEqual([p.name for p in self.fixture.vault.iterdir() if p.name.startswith(".")], [],
+                         "the probe leaves nothing behind")
+        a_file = self.fixture.vault / "plain-file"
+        a_file.write_text("x", encoding="utf-8")
+        self.assertFalse(self.module.writable(a_file / "notes"), "a folder that cannot exist")
+
+    def test_a_notes_folder_that_is_away_keeps_the_remaining_attempts(self):
+        with mock.patch.object(self.module, "call_llm", side_effect=OSError("offline")):
+            note = self.fixture.run(self.module)[0]
+        away = self.fixture.vault.with_name("vault-unmounted")
+        self.fixture.vault.rename(away)
+        self.age_last_attempt(6)
+        with mock.patch.object(self.module, "call_llm", return_value="Back.") as llm:
+            self.fixture.run(self.module, "retry_due")
+            llm.assert_not_called()
+            self.assertEqual(self.state()[:3], (0, "failed", 1), "not given up: the drive may come back")
+            away.rename(self.fixture.vault)
+            self.age_last_attempt(6)
+            self.fixture.run(self.module, "retry_due")
+        self.assertEqual(self.state()[:3], (1, "ok", 2))
+        self.assertIn("Back.", note.read_text(encoding="utf-8"))
+
+    def test_a_note_that_was_renamed_is_given_up_and_said_so(self):
+        with mock.patch.object(self.module, "call_llm", side_effect=OSError("offline")):
+            note = self.fixture.run(self.module)[0]
+        note.rename(note.with_name("Call with the roofer.md"))
+        self.age_last_attempt(6)
+        with mock.patch.object(self.module, "call_llm", return_value="x") as llm, \
+                mock.patch.object(self.module, "log") as log:
+            self.fixture.run(self.module, "retry_due")
+        llm.assert_not_called()
+        self.assertEqual(self.state()[2], self.module.RETRY_LIMIT)
+        self.assertTrue(any("renamed or removed" in str(call) for call in log.call_args_list))
+
     def test_a_note_whose_failure_line_was_removed_is_left_alone_for_good(self):
         with mock.patch.object(self.module, "call_llm", side_effect=OSError("offline")):
             note = self.fixture.run(self.module)[0]
@@ -526,6 +630,67 @@ class HonestOutcomeTests(unittest.TestCase):
         self.assertEqual(self.main("summarize", "--id", self.ident, llm={"return_value": "Fine."}), 0)
         self.assertEqual(self.main("retry", llm={"return_value": "Fine."}), 0, "nothing left to do")
 
+    def test_a_summary_asked_for_by_hand_keeps_what_was_typed_into_the_note(self):
+        note = Path(self.fixture.rows()[0][2])
+        text = note.read_text(encoding="utf-8")
+        note.write_text(text.replace("## Recordings", "My own remark.\n\n## Recordings")
+                        + "\nFooter remark by me.\n", encoding="utf-8")
+        self.assertEqual(self.main("retry", llm={"return_value": "First summary."}), 0)
+        text = note.read_text(encoding="utf-8")
+        for expected in ("First summary.", "My own remark.", "Footer remark by me.",
+                         "summary_model: openrouter:"):
+            self.assertIn(expected, text)
+        self.assertNotIn("AI summary failed", text)
+        # Summarized again: the new summary replaces the old one, the footer stays.
+        self.assertEqual(self.main("summarize", "--id", self.ident, llm={"return_value": "Second summary."}), 0)
+        text = note.read_text(encoding="utf-8")
+        self.assertIn("Second summary.", text)
+        self.assertNotIn("First summary.", text)
+        self.assertIn("Footer remark by me.", text)
+        self.assertEqual(text.count("## Recordings"), 1)
+
+    def test_a_note_rewritten_beyond_recognition_is_written_afresh(self):
+        note = Path(self.fixture.rows()[0][2])
+        note.write_text("# Only my own words now\n", encoding="utf-8")
+        self.assertEqual(self.main("summarize", "--id", self.ident, llm={"return_value": "Fine."}), 0)
+        text = note.read_text(encoding="utf-8")
+        self.assertIn("Fine.", text)
+        self.assertIn("## Combined transcript", text)
+
+    def test_the_summary_section_is_found_by_its_headings_only(self):
+        into = self.module.summary_into
+        note = "---\nsummary_model: none\n---\n\n## Summary\n\n{}\n\n## Recordings\n\n- one\n"
+        for placeholder in ("> AI summary failed (offline). It is tried again", self.module.NO_BACKEND_HINT,
+                            "> AI summary skipped: this session ended", "> AI summaries are turned off (x).",
+                            "> No AI summary: no speech was transcribed in this session."):
+            done = into(note.format(placeholder + "\n\nMine."), "NEW", "tool:m")
+            self.assertEqual(done, "---\nsummary_model: tool:m\n---\n\n## Summary\n\nNEW\n\nMine.\n\n"
+                                   "## Recordings\n\n- one\n", placeholder)
+        self.assertIsNone(into("## Recordings\n\n## Summary\n", "NEW", "m"))
+        self.assertIsNone(into("## Summary\n\n## Summary\n\n## Recordings\n", "NEW", "m"))
+        self.assertIsNone(into("no headings at all", "NEW", "m"))
+
+    def test_rebuild_waits_while_a_recording_of_the_day_is_queued_again(self):
+        self.assertEqual(self.main("summarize", "--id", self.ident, llm={"return_value": "Paid for."}), 0)
+        note = Path(self.fixture.rows()[0][2])
+        audio = next(self.fixture.archive.glob("*.wav"))
+        # `transcribe.py --redo`: the recording waits in the queue for the next cycle.
+        (self.fixture.archive / f"{audio.name}.complete.json").unlink()
+        (self.fixture.queue / audio.name).symlink_to(audio)
+        self.assertEqual(self.main("rebuild", "--date", "2026-09-05", llm={"return_value": "x"}), 1)
+        self.assertIn("Paid for.", note.read_text(encoding="utf-8"), "the note and its summary are still there")
+        self.assertEqual(len(self.fixture.rows()), 1)
+
+    def test_rebuild_takes_one_real_date_only(self):
+        self.assertEqual(self.main("summarize", "--id", self.ident, llm={"return_value": "Paid for."}), 0)
+        note = Path(self.fixture.rows()[0][2])
+        for wrong in ("2026-09-0", "2026-09", "2026", "2026-13-45", "yesterday", "2026-09-05%"):
+            with self.assertRaises(SystemExit, msg=wrong), mock.patch("sys.stderr"):
+                self.main("rebuild", "--date", wrong, llm={"return_value": "x"})
+            self.assertIn("Paid for.", note.read_text(encoding="utf-8"), wrong)
+        self.assertEqual(self.main("rebuild", "--date", "2026-9-5", llm={"return_value": "Again."}), 0)
+        self.assertIn("Again.", Path(self.fixture.rows()[0][2]).read_text(encoding="utf-8"))
+
     def test_rebuild_refuses_to_throw_away_summaries_it_could_not_write_again(self):
         self.assertEqual(self.main("summarize", "--id", self.ident, llm={"return_value": "Paid for."}), 0)
         note = Path(self.fixture.rows()[0][2])
@@ -582,6 +747,16 @@ class DoctorConfigTests(unittest.TestCase):
         self.assertEqual(self.doctor.check_config({**self.base, "RECORDER_DIR": "",
                                                    "WATCH_DIRS": "/srv/audio"}), [])
         self.assertEqual(self.doctor.check_config(self.base), [], "an absent setting is the default")
+
+    def test_ollama_users_are_told_about_its_short_memory(self):
+        warn = self.doctor.ollama_context_warning
+        ollama = {**self.base, "SUMMARY_BACKEND": "openai", "LLM_MODEL": "gemma3:12b"}
+        self.assertIn("OLLAMA_CONTEXT_LENGTH", " ".join(warn(ollama)), "the default address is Ollama's")
+        self.assertTrue(warn({**ollama, "LLM_BASE_URL": "http://localhost:11434/v1"}))
+        self.assertEqual(warn({**ollama, "LLM_BASE_URL": "http://127.0.0.1:8080/v1"}), [], "another server")
+        self.assertEqual(warn({**self.base, "SUMMARY_BACKEND": "command"}), [])
+        self.assertEqual(warn(self.base), [])
+        self.assertEqual(self.doctor.check_config(ollama), [], "a warning, never a refusal")
 
     def run_doctor(self, config_path):
         import io

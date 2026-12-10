@@ -111,6 +111,20 @@ An empty `SUMMARY_BACKEND` means `openrouter` when `OPENROUTER_API_KEY` is set a
 | `MAP_WINDOW_CHARS` | `80000` | Character window used before map-reduce summarization |
 | `FILE_SUMMARY` | `1` | Per-recording summary block at the top of each transcript note |
 
+### Ollama and long recordings
+
+Ollama reads only a limited amount of a prompt. On a machine without a large graphics card the default is about 4,000 tokens, roughly a quarter of an hour of talk, and it drops what does not fit **without an error**: the summary comes back, made from the last minutes of the session only. Summaries reach Ollama through its OpenAI-compatible address, which has no way to raise that limit per request, so raise it where Ollama starts:
+
+```bash
+sudo systemctl edit ollama
+# in the editor that opens, add these two lines, then save:
+#   [Service]
+#   Environment="OLLAMA_CONTEXT_LENGTH=32000"
+sudo systemctl restart ollama
+```
+
+(When you start Ollama by hand: `OLLAMA_CONTEXT_LENGTH=32000 ollama serve`. In the Ollama desktop app it is the context length slider in its settings.) A larger context needs more memory and is slower; 32,000 covers about two hours of talk in one request. The doctor reminds you of this while `SUMMARY_BACKEND="openai"` points at Ollama's port. A request is abandoned after four minutes, which a long session on a processor alone can exceed; if summaries time out, lower `MAP_WINDOW_CHARS` (for example to `24000`) so a long session is summarized in several smaller steps.
+
 Command recipes, taken from each tool's documentation; confirm with `sessions.py test-backend` and use full paths if the tool is not on the background service's `PATH`:
 
 ```ini

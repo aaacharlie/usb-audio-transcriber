@@ -10,6 +10,10 @@
     usb-audio-transcriber sessions ...       session notes: list, retry, rebuild,
                                              summarize, test-backend
     usb-audio-transcriber search WORDS       full-text search across every transcript
+    usb-audio-transcriber transcribe --redo NAME | --forget-failures
+                                             transcribe a recording again; retry failed ones
+    usb-audio-transcriber housekeeping [--now | --dry-run]
+                                             compress old recordings (ARCHIVE_COMPRESS_DAYS)
     usb-audio-transcriber model-cache ...    Whisper models: status, download, remove
     usb-audio-transcriber benchmark FILE     compare model profiles on one recording
     usb-audio-transcriber cycle [--wait]     one ingest-and-transcribe cycle now
@@ -413,6 +417,18 @@ COMMANDS = {"install": install, "uninstall": uninstall, "update": update, "paths
 
 
 def main(argv=None):
+    """The command, with output that may be piped into `head`: the reader
+    leaving early is not an error and gets no traceback."""
+    try:
+        code = dispatch(argv)
+        sys.stdout.flush()
+        return code
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
+
+
+def dispatch(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     root_override = None
     if argv and argv[0].startswith("--root="):

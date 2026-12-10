@@ -193,7 +193,7 @@ $PYTHON $APP/bin/housekeeping.py --now
 $PYTHON $APP/bin/housekeeping.py --dry-run
 ```
 
-The original is deleted only after the compressed copy exists, has the same length, and is flushed to disk. A recording that does not shrink by at least 30 percent, cannot be converted, is still queued, or failed to transcribe is left exactly as it is. An interrupted run is finished by the next one. Home in the control panel shows the archive's size.
+The original is deleted only after the compressed copy exists, has the same length, and is flushed to disk. A recording that does not shrink by at least 30 percent, is still queued, or failed to transcribe is left exactly as it is, and so is a file with a picture or a second sound track (a phone video, a multi-track recording), because a compressed copy would lose those. A conversion that fails for a reason that may pass (a full disk, a read-only archive) is tried again a day later, or at once with `--now`. An interrupted run is finished by the next one. Home in the control panel shows the archive's size.
 
 ## Manage model caches
 

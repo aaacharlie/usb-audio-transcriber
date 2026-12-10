@@ -27,13 +27,28 @@ LOG_MAX_BYTES="${USB_AUDIO_TRANSCRIBER_LOG_MAX_BYTES:-5000000}"
 if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt "$LOG_MAX_BYTES" ]; then
   mv -f "$LOG" "$LOG.1"
 fi
+STEP_ERR="$ROOT/var/state/step-error.txt"
+# A step that ends with an error is put on record: one notification, and the
+# reason in the control panel. Without this only the log knew, every minute.
+# The transcriber does the same for itself.
+step() {
+  local name="$1" code=0
+  shift
+  "$@" 2>"$STEP_ERR" || code=$?
+  cat "$STEP_ERR" >&2
+  if [ "$code" -ne 0 ]; then
+    "$PYTHON" "$BIN/report-failure.py" "$name" "$code" "$STEP_ERR" || true
+  fi
+  return "$code"
+}
 {
-  "$PYTHON" "$BIN/ingest.py"
+  step "Import" "$PYTHON" "$BIN/ingest.py"
   "$PYTHON" "$BIN/progress-popup.py" \
     >>"$LOG" 2>&1 9>&- &
   "$PYTHON" "$BIN/transcribe.py"
-  "$PYTHON" "$BIN/sessions.py"
-  "$PYTHON" "$BIN/search.py" --index
+  step "Session notes" "$PYTHON" "$BIN/sessions.py"
+  step "Search index" "$PYTHON" "$BIN/search.py" --index
+  rm -f "$STEP_ERR" "$ROOT/var/state/step-failure.json"
   # Compresses old recordings when ARCHIVE_COMPRESS_DAYS is set; a failure
   # here must never fail a cycle that already did its work.
   "$PYTHON" "$BIN/housekeeping.py" || echo "housekeeping failed (exit $?)"

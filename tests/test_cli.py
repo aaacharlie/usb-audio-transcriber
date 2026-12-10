@@ -295,6 +295,17 @@ class ForwardingTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("unknown command", err)
 
+
+    def test_the_help_lists_every_command_the_docs_tell_people_to_run(self):
+        for command in ("transcribe --redo", "--forget-failures", "housekeeping"):
+            self.assertIn(command, cli.USAGE)
+
+    def test_help_piped_into_head_ends_quietly(self):
+        with mock.patch.object(cli, "dispatch", side_effect=BrokenPipeError(32, "Broken pipe")), \
+                mock.patch.object(cli.os, "dup2") as dup2:
+            self.assertEqual(cli.main(["--help"]), 0)
+        dup2.assert_called_once()
+
     def test_render_quotes_the_command_and_doubles_percent_signs(self):
         rendered = cli.render("ExecStart=@CYCLE_COMMAND@ --wait\nExec=@PANEL_COMMAND@ open\nIcon=@ICON@\n",
                               Path("/home/me/100% mine/bin/usb-audio-transcriber"),

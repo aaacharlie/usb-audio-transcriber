@@ -56,7 +56,7 @@ Good fits: lectures and classes, meetings and site visits, interviews, long phon
 ## The control panel
 
 <p align="center">
-  <img src="docs/assets/panel-home.png" alt="The control panel window on its Home page: timer and plug-in trigger state, last activity, queue, library counts, and buttons to run a cycle or pause automatic runs" width="100%">
+  <img src="docs/assets/panel-home.png" alt="The control panel window on its Home page: what the pipeline is doing, buttons to run a cycle or pause automatic runs, counts of recordings, sessions, summaries and the queue, and the most recent recordings with a link to each transcript" width="100%">
 </p>
 
 Install adds a **USB Audio Transcriber** entry to your app menu. It opens the control panel, a native desktop window (GTK 4 / libadwaita; the same thing is also a web page for your phone or a machine without the GTK bindings): what the pipeline is doing right now, every session with a Summarize button that sends it to the AI tool you choose, search across everything, and every setting as a form with a "Find my Obsidian vault" button. It runs on your machine behind a private link, and each button maps to a script you could run yourself. Details in [the panel guide](docs/panel.md).
@@ -196,11 +196,12 @@ Either way the installed `config.env` is preserved.
 ### Uninstall
 
 ```bash
-./uninstall.sh                    # one-line installer or clone
+~/.local/share/usb-audio-transcriber/src/uninstall.sh   # one-line installer
+./uninstall.sh                    # in your own clone
 usb-audio-transcriber uninstall && pipx uninstall usb-audio-transcriber   # pipx
 ```
 
-This removes deployed code, the virtual environment, and the user systemd units. It deliberately preserves `config.env`, runtime state, archives, transcripts, and model caches so uninstalling cannot silently erase user data.
+This removes deployed code, the virtual environment, and the user systemd units (after the one-line installer, the downloaded source in `~/.local/share/usb-audio-transcriber/src` stays and can be deleted by hand). It deliberately preserves `config.env`, runtime state, archives, transcripts, and model caches so uninstalling cannot silently erase user data.
 
 ## Status and logs
 

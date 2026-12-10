@@ -46,6 +46,63 @@ class RunCycleTests(unittest.TestCase):
             self.assertIn("ingest failed", result.stdout)
 
 
+    def test_a_step_that_fails_is_put_on_record_once_and_cleared_when_it_passes(self):
+        import json
+        import shutil
+        import sys
+        import time
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir, tools = root / "bin", root / "tools"
+            bin_dir.mkdir()
+            tools.mkdir()
+            for name in ("report-failure.py", "pipeline_config.py", "notify.py"):
+                shutil.copy(ROOT / "bin" / name, bin_dir / name)
+            for name in ("ingest.py", "progress-popup.py", "transcribe.py", "search.py", "housekeeping.py"):
+                (bin_dir / name).write_text("", encoding="utf-8")
+            sessions = bin_dir / "sessions.py"
+            # What a mistyped SESSION_GAP_MIN does while the script is being loaded.
+            sessions.write_text('print("starting"); int("twenty")\n', encoding="utf-8")
+            (root / "config.env").write_text('NOTIFY="1"\n', encoding="utf-8")
+            sent = root / "sent.log"
+            fake = tools / "notify-send"
+            fake.write_text(f'#!/usr/bin/env bash\necho "$@" >> "{sent}"\n', encoding="utf-8")
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+            env = os.environ | {"USB_AUDIO_TRANSCRIBER_ROOT": str(root),
+                                "USB_AUDIO_TRANSCRIBER_PYTHON": sys.executable,
+                                "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
+            env.pop("USB_AUDIO_TRANSCRIBER_BIN", None)
+
+            def cycle():
+                return subprocess.run(["bash", str(ROOT / "bin" / "run-cycle.sh")], capture_output=True,
+                                      text=True, env=env, check=False, timeout=60)
+
+            def notifications():
+                for _ in range(40):  # the notification is sent by a detached process
+                    if sent.exists():
+                        break
+                    time.sleep(0.05)
+                time.sleep(0.2)
+                return sent.read_text(encoding="utf-8").splitlines() if sent.exists() else []
+
+            for _minute in range(3):
+                result = cycle()
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("ValueError", result.stdout, "the traceback still reaches the log")
+            progress = json.loads((root / "var" / "state" / "progress.json").read_text(encoding="utf-8"))
+            self.assertEqual(progress["phase"], "Session notes failed")
+            self.assertIn("twenty", progress["failure"])
+            told = notifications()
+            self.assertEqual(len(told), 1, "once, not on every one-minute cycle")
+            self.assertIn("Session notes failed", told[0])
+
+            sessions.write_text("", encoding="utf-8")  # the setting is corrected
+            self.assertEqual(cycle().returncode, 0)
+            self.assertFalse((root / "var" / "state" / "step-failure.json").exists())
+            sessions.write_text('int("twenty")\n', encoding="utf-8")  # and broken again later
+            cycle()
+            self.assertEqual(len(notifications()), 2, "a failure that comes back is news again")
+
     def test_cycle_does_not_wait_for_a_lingering_popup(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
