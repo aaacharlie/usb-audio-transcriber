@@ -14,6 +14,7 @@ import tempfile
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from llm import summary_templates
 from model_profiles import language_problem, profiles_for_config
 from pipeline_config import ROOT, load
 
@@ -139,6 +140,10 @@ def check_config(config):
     prompt_file = config.get("SESSION_PROMPT_FILE", "").strip()
     if prompt_file and not Path(prompt_file).expanduser().is_file():
         failures.append(f"SESSION_PROMPT_FILE is not a readable file: {prompt_file}")
+    template = config.get("SESSION_TEMPLATE", "").strip().lower()
+    if template and template not in summary_templates():
+        failures.append(f"SESSION_TEMPLATE={template} names no summary template; there are: "
+                        + ", ".join(sorted(summary_templates())))
     for entry in watch_dirs(config):
         if not entry.is_absolute():
             failures.append(f"WATCH_DIRS entry must be an absolute path: {entry}")

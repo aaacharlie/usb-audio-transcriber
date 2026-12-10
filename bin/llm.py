@@ -12,13 +12,14 @@ config.env decides how they are produced:
 An empty SUMMARY_BACKEND means openrouter when a key is set, otherwise none,
 which keeps older configurations behaving exactly as before.
 """
+import re
 import shlex
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
-from pipeline_config import log
+from pipeline_config import ASSETS, ROOT, log
 
 OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_OPENROUTER_MODEL = "anthropic/claude-haiku-4.5"
@@ -177,3 +178,73 @@ def split_windows(text, size):
         windows.append(text[start:end].strip())
         start = end
     return [window for window in windows if window]
+
+
+# --------------------------------------------------------------------------- what a summary is made into
+
+GENERAL = "general"
+# Added to whichever prompt is used, so every summary comes back with a title.
+TITLE_INSTRUCTION = (
+    "\n\nOne addition to the above: before the first heading, write one line that starts "
+    'with "Title: " followed by a specific title for this session of at most ten words: what '
+    "it was about, and with whom when that is clear. No quotation marks and no date.")
+TITLE_LINE = re.compile(r"^\s*(?:#+\s*)?\**\s*title\s*\**\s*:\s*\**\s*(.+?)\s*\**\s*$", re.I)
+FOLLOW_UP_HEADING = re.compile(r"^#{1,6}\s*(follow[- ]?ups?|action items|next steps|to[- ]?dos?)\b", re.I)
+BULLET = re.compile(r"^(\s*)[-*+]\s+(?!\[[ xX]\]\s)(.+)$")
+
+
+def summary_templates():
+    """The prompts a summary can be made with, as {name: file}: the general
+    one, the ones that ship with the program (prompts/templates/), and any
+    you add to prompts/templates/ in the data folder."""
+    found = {GENERAL: ASSETS / "prompts" / "session-summary.md"}
+    for folder in (ASSETS / "prompts" / "templates", ROOT / "prompts" / "templates"):
+        try:
+            files = sorted(folder.glob("*.md"))
+        except OSError:
+            files = []
+        for path in files:
+            name = path.stem.lower()
+            if name != GENERAL and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", name):
+                found[name] = path
+    return found
+
+
+def template_label(name):
+    """"phone-call" as people read it: "Phone call"."""
+    return name.replace("-", " ").capitalize()
+
+
+def split_title(text):
+    """(title, the rest) of a summary that starts with a "Title: ..." line;
+    (None, text) when it does not. A model's quotation marks, bold marks and
+    closing full stop are dropped, and an over-long title is cut at a word."""
+    lines = (text or "").split("\n")
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        match = TITLE_LINE.match(line)
+        if not match:
+            return None, text
+        title = " ".join(match.group(1).split()).strip("\"'\u201c\u201d\u2018\u2019 ").rstrip(".")
+        if len(title) > 90:
+            title = title[:90].rsplit(" ", 1)[0].rstrip(",;:- ") + "..."
+        rest = "\n".join(lines[index + 1:]).lstrip("\n")
+        return (title or None), rest
+    return None, text
+
+
+def checkboxes(text):
+    """The summary with the items of its Follow-ups section as Markdown
+    checkboxes ("- [ ] ..."), which Obsidian shows as tasks to tick. A model
+    that wrote plain bullets there is corrected; "None identified" stays."""
+    lines, inside = [], False
+    for line in (text or "").split("\n"):
+        if line.lstrip().startswith("#"):
+            inside = bool(FOLLOW_UP_HEADING.match(line.strip()))
+        elif inside:
+            match = BULLET.match(line)
+            if match and not match.group(2).strip().lower().startswith("none"):
+                line = f"{match.group(1)}- [ ] {match.group(2)}"
+        lines.append(line)
+    return "\n".join(lines)

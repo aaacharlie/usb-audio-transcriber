@@ -527,6 +527,97 @@ class PanelServerTests(unittest.TestCase):
             encoding="utf-8")
         self.assertEqual(json.loads(self.request("/api/status")[1])["profile"], "custom (tiny)")
 
+    def followup_note(self):
+        """A session note with follow-ups in its summary and a look-alike line in its transcript."""
+        note = self.fx.add_session()
+        note.write_text(
+            "---\ndate: 2026-09-05\nsummary_model: m\n---\n\n# Session\n\n## Summary\n\n## Follow-ups\n"
+            "- [ ] Dale: send the **written** estimate\n- [x] Take photos\n* [ ] Call the insurer\n\n"
+            "My own task:\n- [ ] Buy sealant\n\n## Recordings\n\n- one\n\n---\n\n## Combined transcript\n\n"
+            "- [ ] said aloud, not a task\n", encoding="utf-8")
+        return note
+
+    def test_follow_ups_are_every_checkbox_above_the_transcript(self):
+        note = self.followup_note()
+        items = json.loads(self.request("/api/followups")[1])
+        self.assertEqual([(item["text"], item["done"]) for item in items],
+                         [("Dale: send the **written** estimate", False), ("Take photos", True),
+                          ("Call the insurer", False), ("Buy sealant", False)])
+        self.assertEqual({item["note"] for item in items}, {str(note)})
+        self.assertEqual(items[0]["started_at"], "2026-09-05T09:00:00")
+        self.assertIsNone(items[0]["title"], "this database was made before sessions had titles")
+
+    def test_ticking_a_follow_up_changes_that_line_of_the_note_and_no_other(self):
+        note = self.followup_note()
+        before = note.read_text(encoding="utf-8")
+        item = json.loads(self.request("/api/followups")[1])[2]
+        body = {"note": item["note"], "line": item["line"], "text": item["text"], "done": True}
+        status, reply, _ = self.request("/api/followup", "POST", body)
+        self.assertEqual((status, json.loads(reply)["done"]), (200, True))
+        self.assertEqual(note.read_text(encoding="utf-8"), before.replace("* [ ] Call the insurer", "* [x] Call the insurer"))
+        # The note was edited in the notes app meanwhile: lines moved down by two.
+        note.write_text(note.read_text(encoding="utf-8").replace("## Follow-ups\n", "## Follow-ups\n\nA remark.\n"),
+                        encoding="utf-8")
+        status, _reply, _ = self.request("/api/followup", "POST", {**body, "done": False})
+        self.assertEqual(status, 200, "found again by its text")
+        self.assertIn("* [ ] Call the insurer", note.read_text(encoding="utf-8"))
+        self.assertEqual(oct(note.stat().st_mode & 0o777), oct(0o644), "the note keeps its permissions")
+
+    def test_a_follow_up_that_is_no_longer_there_changes_nothing(self):
+        note = self.followup_note()
+        before = note.read_text(encoding="utf-8")
+        for body in ({"note": str(note), "line": 9, "text": "Not in the note", "done": True},
+                     {"note": str(note), "line": 99, "text": "said aloud, not a task", "done": True},
+                     {"note": str(note), "line": 25, "text": "said aloud, not a task", "done": True},
+                     {"note": "/etc/passwd", "line": 0, "text": "x", "done": True},
+                     {"note": str(self.fx.vault / "stranger.md"), "line": 0, "text": "x", "done": True}):
+            if body["note"].endswith("stranger.md"):
+                Path(body["note"]).write_text("- [ ] x\n", encoding="utf-8")
+            status, reply, _ = self.request("/api/followup", "POST", body)
+            self.assertEqual(status, 400, reply)
+        self.assertEqual(note.read_text(encoding="utf-8"), before)
+        self.assertEqual(self.request("/api/followup", "POST", {}, token=False)[0], 401)
+
+    def test_sessions_carry_their_titles_once_the_database_has_them(self):
+        self.fx.add_session()
+        self.assertIsNone(json.loads(self.request("/api/sessions")[1])[0]["title"])
+        with closing(sqlite3.connect(self.fx.state)) as con:
+            con.execute("ALTER TABLE sessions ADD COLUMN title TEXT")
+            con.execute("UPDATE sessions SET title='Roof estimate with Dale'")
+            con.commit()
+        self.assertEqual(json.loads(self.request("/api/sessions")[1])[0]["title"], "Roof estimate with Dale")
+        self.assertEqual(json.loads(self.request("/api/followups")[1]), [])
+
+    def test_the_status_lists_the_kinds_of_summary_and_how_notes_open(self):
+        status = json.loads(self.request("/api/status")[1])
+        names = [kind["name"] for kind in status["templates"]]
+        self.assertEqual(names[0], "general")
+        self.assertIn({"name": "phone-call", "label": "Phone call"}, status["templates"])
+        self.assertEqual(status["template"], "general")
+        self.assertEqual(status["notes_open_in"], "editor", "this notes folder is not in an Obsidian vault")
+        (self.fx.vault / ".obsidian").mkdir()
+        with mock.patch.object(self.panel.notify, "obsidian_installed", return_value=True):
+            self.assertEqual(json.loads(self.request("/api/status")[1])["notes_open_in"], "obsidian")
+            with mock.patch.object(self.panel.shutil, "which", return_value="/usr/bin/xdg-open"), \
+                    mock.patch.object(self.panel.subprocess, "Popen") as popen:
+                note = self.fx.add_session()
+                self.assertEqual(self.request("/api/open", "POST", {"path": str(note)})[0], 200)
+            self.assertTrue(popen.call_args.args[0][1].startswith("obsidian://open?path="))
+
+    def test_rename_and_summarize_as_become_plain_commands(self):
+        command = self.panel.job_command
+        python, script = self.panel.PYTHON, str(self.fx.bin / "sessions.py")
+        self.assertEqual(command("rename", {"id": "abc123", "title": "  Roof   estimate "}),
+                         ([python, script, "title", "--id", "abc123", "--set", "Roof estimate"], "Rename a session"))
+        for bad in ({"id": "abc123", "title": " "}, {"id": "", "title": "x"}, {"id": "a", "title": "x" * 121}):
+            with self.assertRaises(ValueError):
+                command("rename", bad)
+        self.assertEqual(command("summarize", {"ids": ["abc123"], "template": "Phone-Call"})[0],
+                         [python, script, "summarize", "--id", "abc123", "--template", "phone-call"])
+        self.assertEqual(command("retry", {"template": "", "backend": ""})[0], [python, script, "retry"])
+        with self.assertRaises(ValueError):
+            command("summarize", {"ids": ["abc123"], "template": "../../etc/passwd"})
+
     def test_a_stale_audio_line_falls_back_to_the_completion_marker(self):
         audio, note, _session = self.audio_fixture()
         note.write_text("---\ntype: transcript\naudio: /old/place/rec1.wav\n---\n", encoding="utf-8")

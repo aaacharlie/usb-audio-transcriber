@@ -17,6 +17,7 @@ import argparse
 import errno
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -34,9 +35,10 @@ from urllib.parse import parse_qs, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import doctor as doctor_module
 import setup as setup_module
-from llm import backend_choice, backend_from_config
+from llm import GENERAL, backend_choice, backend_from_config, summary_templates, template_label
 from model_profiles import artifact_path, completed_layout, cache_path_for, gave_up, set_aside, \
     directory_size, hub_cache_root, profiles_for, profiles_for_config
+import notify
 from pipeline_config import ASSETS, ROOT, has_line_break, lines_of, load, log, \
     read_progress, unquote, version
 
@@ -151,6 +153,9 @@ SETTINGS = [
          "help": "Pick a stronger model for whole-session summaries; empty uses the backend's usual model."},
         {"key": "SESSION_SUBJECT", "label": "What your recordings are about", "type": "text",
          "help": "Goes into the summary prompt so the model can fix misheard jargon and names."},
+        {"key": "SESSION_TEMPLATE", "label": "Kind of recording to summarize as", "type": "choice",
+         "choices": ["", *(name for name in summary_templates() if name != GENERAL)],
+         "help": "Each kind has its own summary layout (a phone call, a site visit, a voice memo...). Empty uses the general one. The Sessions page can pick another for one summary."},
         {"key": "FILE_SUMMARY", "label": "Summary at the top of every transcript note", "type": "bool"},
         {"key": "SESSION_SUMMARY", "label": "Summarize sessions automatically", "type": "bool"},
         {"key": "SESSION_PROMPT_FILE", "label": "Custom prompt file (optional)", "type": "path",
@@ -211,6 +216,7 @@ DEFAULTS = {
     'OPENROUTER_MODEL': 'anthropic/claude-haiku-4.5',
     'SESSION_SUMMARY_MODEL': '',
     'SESSION_SUBJECT': '',
+    'SESSION_TEMPLATE': '',
     'FILE_SUMMARY': '1',
     'SESSION_SUMMARY': '1',
     'SESSION_PROMPT_FILE': '',
@@ -493,10 +499,17 @@ def status():
         "compress_days": config.get("ARCHIVE_COMPRESS_DAYS", "").strip(),
         "summaries": {"backend": backend, "ready": ready,
                       "subject": config.get("SESSION_SUBJECT", "")},
+        # The kinds of recording a summary can be laid out for, and the usual one.
+        "templates": [{"name": name, "label": template_label(name)} for name in summary_templates()],
+        "template": config.get("SESSION_TEMPLATE", "").strip().lower() or GENERAL,
         # Empty means the single model named by WHISPER_MODEL.
         "profile": config.get("WHISPER_MODEL_PROFILE", "fast").strip()
         or f"custom ({profiles_for_config(config)[-1].model_id})",
         "vault": config["VAULT_DIR"],
+        # What "Open" does with a note: Obsidian when the notes folder is in a
+        # vault and Obsidian is installed, the desktop's text editor otherwise.
+        "notes_open_in": "obsidian" if notify.obsidian_vault(Path(config["VAULT_DIR"]) / "x.md") is not None
+        and notify.obsidian_installed() else "editor",
         "config_path": str(CFG_PATH),
         "now": datetime.now().isoformat(timespec="seconds"),
     }
@@ -523,13 +536,16 @@ def sessions():
         return []
     rows = []
     try:
+        # A database last written by a version before titles has no such column yet.
+        titled = "title" in {column[1] for column in con.execute("PRAGMA table_info(sessions)")}
         for row in con.execute(
-            "SELECT id, started_at, ended_at, members, note, summarized, created_at "
-            "FROM sessions ORDER BY started_at DESC"
+            f"SELECT id, started_at, ended_at, members, note, summarized, created_at, "
+            f"{'title' if titled else 'NULL AS title'} FROM sessions ORDER BY started_at DESC"
         ):
             note = Path(row["note"]) if row["note"] else None
             rows.append({
                 "id": row["id"], "started_at": row["started_at"], "ended_at": row["ended_at"],
+                "title": row["title"] or None,
                 "recordings": len(json.loads(row["members"])),
                 "note": str(note) if note else None,
                 "note_name": note.stem if note else None,
@@ -543,6 +559,70 @@ def sessions():
     finally:
         con.close()
     return rows
+
+
+CHECKBOX = re.compile(r"^(\s*[-*+] \[)([ xX])(\] )(.+)$")
+TRANSCRIPT_HEADING = "## Combined transcript"
+
+
+def followups(limit=200):
+    """Every checkbox in the recent session notes, above their transcripts:
+    the follow-ups a summary listed and any task typed into the note by hand.
+    Newest session first."""
+    items = []
+    for session in sessions()[:limit]:
+        if not session["note_exists"]:
+            continue
+        try:
+            lines = Path(session["note"]).read_text(encoding="utf-8").split("\n")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for index, line in enumerate(lines):
+            if line.startswith(TRANSCRIPT_HEADING):
+                break
+            match = CHECKBOX.match(line)
+            if match:
+                items.append({"note": session["note"], "note_name": session["note_name"],
+                              "title": session["title"], "started_at": session["started_at"],
+                              "line": index, "text": match.group(4).strip(),
+                              "done": match.group(2) != " "})
+    return items
+
+
+def set_followup(note_path, line, text, done):
+    """Tick or untick one follow-up in its note, changing that line only. The
+    line is found by its text as well as its number, so a note edited since
+    the list was made is never changed in the wrong place."""
+    target = allowed_path(note_path)
+    if target is None or target.is_dir() or not known_note(target):
+        raise ValueError("that file is not a session note of this pipeline")
+    lines = target.read_text(encoding="utf-8").split("\n")
+    text = (text or "").strip()
+
+    # Only above the transcript, as in the list: words that were said aloud
+    # and happen to look like a checkbox are never a task.
+    last = next((index for index, row in enumerate(lines) if row.startswith(TRANSCRIPT_HEADING)),
+                len(lines))
+
+    def is_it(index):
+        match = CHECKBOX.match(lines[index])
+        return bool(match) and match.group(4).strip() == text
+
+    if not (isinstance(line, int) and 0 <= line < last and is_it(line)):
+        same = [index for index in range(last) if is_it(index)]
+        if len(same) != 1:
+            raise ValueError("the note has changed since this list was made; refresh and try again")
+        line = same[0]
+    match = CHECKBOX.match(lines[line])
+    lines[line] = f"{match.group(1)}{'x' if done else ' '}{match.group(3)}{match.group(4)}"
+    temp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        temp.write_text("\n".join(lines), encoding="utf-8")
+        shutil.copymode(target, temp)
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
+    return {"ok": True, "line": line, "done": bool(done)}
 
 
 def recordings(limit=40):
@@ -909,6 +989,18 @@ def job_command(kind, params):
     if backend and backend not in ("command", "openai", "openrouter"):
         raise ValueError("unknown backend")
     extra = ["--backend", backend] if backend else []
+    template = str(params.get("template") or "").strip().lower()
+    if template:
+        if template not in summary_templates():
+            raise ValueError("unknown summary template")
+        extra += ["--template", template]
+    if kind == "rename":
+        ident, title = str(params.get("id") or "").strip(), " ".join(str(params.get("title") or "").split())
+        if not ident or not title:
+            raise ValueError("a session and a title are needed")
+        if len(title) > 120:
+            raise ValueError("a title can be at most 120 characters")
+        return script("sessions.py") + ["title", "--id", ident, "--set", title], "Rename a session"
     if kind == "summarize":
         ids = [str(i) for i in params.get("ids", []) if str(i).strip()]
         if not ids:
@@ -1119,6 +1211,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(sessions())
             if url.path == "/api/recordings":
                 return self.send_json(recordings())
+            if url.path == "/api/followups":
+                return self.send_json(followups())
             if url.path == "/api/note":
                 asked = params.get("path", [""])[0]
                 target = allowed_path(asked)
@@ -1184,6 +1278,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(job, HTTPStatus.ACCEPTED)
             if url.path == "/api/nonce":
                 return self.send_json({"nonce": self.server.issue_nonce()})
+            if url.path == "/api/followup":
+                return self.send_json(set_followup(body.get("note", ""), body.get("line"),
+                                                   body.get("text", ""), bool(body.get("done"))))
             if url.path == "/api/open":
                 target = allowed_path(body.get("path", ""))
                 if target is None:
@@ -1191,7 +1288,7 @@ class Handler(BaseHTTPRequestHandler):
                 opener = shutil.which("xdg-open")
                 if not opener:
                     return self.send_json({"ok": False, "error": "xdg-open is not available here"})
-                subprocess.Popen([opener, str(target)], stdin=subprocess.DEVNULL,
+                subprocess.Popen([opener, notify.open_target(target)], stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  close_fds=True, start_new_session=True)
                 return self.send_json({"ok": True})

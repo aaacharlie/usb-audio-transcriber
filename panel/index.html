@@ -13,7 +13,7 @@
     --text: #0f172a; --muted: #526079;
     --accent: #f59e0b; --accent-hover: #fbbf24; --accent-edge: #d97706; --accent-text: #0f172a;
     --link: #0369a1; --chip: #e0f2fe; --chip-text: #0369a1;
-    --mark: #fde68a; --mark-text: #0f172a;
+    --mark: #fde68a; --mark-text: #0f172a; --found: #fef3c7;
     --ok: #166534; --ok-bg: #dcfce7; --ok-dot: #16a34a;
     --warn: #92400e; --warn-bg: #fef3c7; --warn-dot: #d97706;
     --bad: #b91c1c; --bad-bg: #fee2e2; --bad-dot: #dc2626;
@@ -29,7 +29,7 @@
       --text: #e6ebf4; --muted: #9aa8bd;
       --accent-edge: transparent;
       --link: #7dd3fc; --chip: #1a374f; --chip-text: #7dd3fc;
-      --mark: rgba(245, 158, 11, .30); --mark-text: #fde68a;
+      --mark: rgba(245, 158, 11, .30); --mark-text: #fde68a; --found: rgba(245, 158, 11, .16);
       --ok: #86efac; --ok-bg: rgba(34, 197, 94, .16); --ok-dot: #22c55e;
       --warn: #fcd34d; --warn-bg: rgba(245, 158, 11, .16); --warn-dot: #f59e0b;
       --bad: #fca5a5; --bad-bg: rgba(239, 68, 68, .18); --bad-dot: #ef4444;
@@ -157,6 +157,17 @@
   td.c-act { width: 1%; white-space: nowrap; }
   .c-name b, .s-when b { font-weight: 600; }
   .s-name { font-size: 13px; }
+  .s-title { font-weight: 650; }
+  .sec-note { font-size: 13px; font-weight: 500; }
+  .followups { padding: 6px 18px; }
+  .fu { display: flex; gap: 12px; align-items: flex-start; padding: 10px 0; border-top: 1px solid var(--line); }
+  .fu:first-child { border-top: 0; }
+  .fu input { margin-top: 3px; width: 17px; height: 17px; accent-color: var(--accent, #f59e0b); flex: none; }
+  .fu-body { min-width: 0; }
+  .fu-from { font-size: 13px; }
+  .fu.done .fu-text { text-decoration: line-through; color: var(--muted); }
+  .fu-none { margin: 10px 0; }
+  .fu-more { display: block; padding: 10px 0 8px; }
   .s-when, .s-name { white-space: nowrap; }
   .reason { display: block; font-size: 13px; color: var(--bad); margin-top: 2px; }
   tr.failed td:first-child { box-shadow: inset 3px 0 var(--bad-dot); }
@@ -254,6 +265,11 @@
   .note a.ts::before, .playhint::before { content: ""; border-left: 7px solid currentColor; border-top: 4.5px solid transparent;
     border-bottom: 4.5px solid transparent; }
   .note a.ts:hover { box-shadow: inset 0 0 0 1px currentColor; }
+  .note .found { background: var(--found); border-radius: 6px; box-shadow: 0 0 0 4px var(--found); }
+  a.hit-play { cursor: pointer; text-decoration: none; }
+  a.hit-play::before { content: ""; display: inline-block; margin-right: 5px; border-left: 6px solid currentColor;
+    border-top: 4px solid transparent; border-bottom: 4px solid transparent; }
+  a.hit-play:hover { box-shadow: inset 0 0 0 1px currentColor; }
   .playerbar { border-top: 1px solid var(--line); background: var(--panel); padding: 10px 18px; }
   #player { display: block; width: 100%; height: 40px; }
   .toast { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg);
@@ -380,6 +396,8 @@
         </div>
       </div>
       <div class="stats" id="home-stats"></div>
+      <h2 class="sec" id="followups-head" hidden>Follow-ups <span class="muted sec-note" id="followups-count"></span></h2>
+      <div class="card followups" id="home-followups" hidden></div>
       <h2 class="sec">Recent recordings <button class="linkbtn" data-goto="recordings">All recordings</button></h2>
       <div id="home-recordings"></div>
       <h2 class="sec">Activity</h2>
@@ -392,7 +410,8 @@
       <div class="head">
         <h1>Sessions</h1>
         <div class="row">
-          <select id="backend-pick" style="width:auto"></select>
+          <select id="backend-pick" style="width:auto" aria-label="Summary backend"></select>
+          <select id="template-pick" style="width:auto" aria-label="Kind of recording to summarize as"></select>
           <button class="btn" id="btn-retry">Summarize all without a summary</button>
           <button class="btn primary" id="btn-summarize">Summarize selected</button>
         </div>
@@ -538,6 +557,7 @@
     try { state.status = await api("/api/status"); } catch (e) { setPill("bad", "Panel unreachable"); return; }
     const s = state.status, p = s.progress || {};
     $("version").textContent = "control panel " + (s.version || "");
+    $("drawer-open").textContent = s.notes_open_in === "obsidian" ? "Open in Obsidian" : "Open in your editor";
     const timer = s.units && s.units.timer;
     const paused = timer && timer.active !== "active";
     const running = state.jobs.find((j) => j.status === "running");
@@ -557,12 +577,15 @@
     const c = s.counts || {};
     const library = [c.recordings, s.queued, !!p.active].join("|");
     const notes = [c.sessions, c.summarized].join("|");
+    fillTemplatePicker();
     if (state.librarySeen !== undefined && state.librarySeen !== library) {
       loadRecordings("home-recordings");
       if (document.querySelector("#view-recordings.active")) loadRecordings("recordings-table");
     }
-    if (state.notesSeen !== undefined && state.notesSeen !== notes && !state.pollJobs
-        && document.querySelector("#view-sessions.active")) loadSessions();
+    if (state.notesSeen !== undefined && state.notesSeen !== notes && !state.pollJobs) {
+      if (document.querySelector("#view-sessions.active")) loadSessions();
+      loadFollowups();
+    }
     state.librarySeen = library; state.notesSeen = notes;
   }
   function setPill(kind, text) {
@@ -627,20 +650,66 @@
   }
 
   // ---------------------------------------------------------------- sessions
+  // Follow-ups: every checkbox in the recent session notes. Ticking one here
+  // ticks it in the note, so the notes app shows the same thing.
+  async function loadFollowups() {
+    let items;
+    try { items = await api("/api/followups"); } catch (e) { return; }
+    state.followups = items;
+    const open = items.filter((f) => !f.done);
+    $("followups-head").hidden = $("home-followups").hidden = !items.length;
+    if (!items.length) return;
+    $("followups-count").textContent = `${open.length} open` + (items.length > open.length ? ` · ${items.length - open.length} done` : "");
+    const shown = state.allFollowups ? open : open.slice(0, 8);
+    $("home-followups").innerHTML = (open.length ? shown.map((f) => `<div class="fu">
+        <input type="checkbox" data-followup="${items.indexOf(f)}" aria-label="Done: ${esc(f.text)}">
+        <div class="fu-body"><div class="fu-text">${esc(f.text).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")}</div>
+        <a class="wiki fu-from" data-note="${esc(f.note)}">${esc(f.title || when(f.started_at))}</a></div></div>`).join("")
+      : '<p class="muted fu-none">Nothing open. Follow-ups from new summaries appear here.</p>')
+      + (open.length > shown.length ? `<button class="linkbtn fu-more" id="followups-more">Show all ${open.length}</button>` : "");
+    const more = $("followups-more");
+    if (more) more.addEventListener("click", () => { state.allFollowups = true; loadFollowups(); });
+  }
+  document.addEventListener("change", async (e) => {
+    const box = e.target.closest("[data-followup]");
+    if (!box) return;
+    const f = state.followups[Number(box.dataset.followup)];
+    box.closest(".fu").classList.toggle("done", box.checked);
+    try { await api("/api/followup", { method: "POST", body: { note: f.note, line: f.line, text: f.text, done: box.checked } }); f.done = box.checked; }
+    catch (err) { toast(err.message); loadFollowups(); return; }
+    const open = state.followups.filter((x) => !x.done).length;
+    $("followups-count").textContent = `${open} open · ${state.followups.length - open} done`;
+  });
   async function loadSessions() {
     try { state.sessions = await api("/api/sessions"); } catch (e) { $("sessions-table").innerHTML = `<p class="failures">${esc(e.message)}</p>`; return; }
     if (!state.sessions.length) { $("sessions-table").innerHTML = empty("list", "No sessions yet", "They appear after the first transcribed recordings."); return; }
     $("sessions-table").innerHTML = `<div class="tablewrap"><table class="sess"><thead><tr><th class="c-check"><label class="all"><input type="checkbox" id="check-all" aria-label="Select all"><span>Select all</span></label></th><th>Session</th><th class="c-count">Recordings</th><th>Summary</th><th></th></tr></thead><tbody>` +
       state.sessions.map((s) => `<tr>
         <td class="c-check"><input type="checkbox" class="pick" value="${esc(s.id)}" aria-label="Select this session"></td>
-        <td class="c-sess"><div class="s-when"><b>${esc(when(s.started_at))}</b> to ${esc((s.ended_at || "").slice(11, 16))}</div><div class="muted s-name">${esc(s.note_name || "")}<span class="only-phone"> · ${plural(s.recordings, "recording")}</span></div></td>
+        <td class="c-sess">${s.title ? `<div class="s-title">${esc(s.title)}</div>` : ""}<div class="s-when">${s.title ? esc(when(s.started_at)) : `<b>${esc(when(s.started_at))}</b>`} to ${esc((s.ended_at || "").slice(11, 16))}</div><div class="muted s-name">${esc(s.note_name || "")}<span class="only-phone"> · ${plural(s.recordings, "recording")}</span></div></td>
         <td class="c-count">${s.recordings}</td>
         <td class="c-sum">${s.summarized ? `<span class="tag ok">summarized</span> <span class="muted">${esc(s.summary_model || "")}</span>` : '<span class="tag">no summary yet</span>'}</td>
         <td class="c-act"><div class="row"><button class="btn small quiet" data-note="${esc(s.note || "")}" ${s.note_exists ? "" : "disabled"}>View</button>
-            <button class="btn small quiet" data-summarize="${esc(s.id)}">Summarize</button></div></td></tr>`).join("") + "</tbody></table></div>";
+            <button class="btn small quiet" data-summarize="${esc(s.id)}">Summarize</button>
+            <button class="btn small quiet" data-rename="${esc(s.id)}" data-title="${esc(s.title || "")}" title="Give this session a title of your own">Rename</button></div></td></tr>`).join("") + "</tbody></table></div>";
     $("check-all").addEventListener("change", (e) => document.querySelectorAll(".pick").forEach((c) => c.checked = e.target.checked));
   }
   function backendChoice() { return $("backend-pick").value; }
+  // The kind of recording the next summary is laid out for (a phone call, a site visit...).
+  function templateChoice() { return $("template-pick").value; }
+  function fillTemplatePicker() {
+    const s = state.status || {}, every = s.templates || [];
+    const usual = (every.find((k) => k.name === s.template) || { label: "General" }).label;
+    const kinds = every.filter((k) => k.name !== s.template);  // the usual one is the first entry
+    const first = "Usual layout (" + usual + ")";
+    const pick = $("template-pick");
+    pick.hidden = !kinds.length;
+    if (pick.options.length === kinds.length + 1 && pick.options[0].textContent === first) return;  // unchanged
+    const chosen = pick.value;
+    pick.innerHTML = [["", first], ...kinds.map((k) => [k.name, "As: " + k.label])]
+      .map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
+    pick.value = kinds.some((k) => k.name === chosen) ? chosen : "";
+  }
   function fillBackendPicker() {
     const configured = state.status ? state.status.summaries.backend : "";
     const first = "Configured backend (" + (configured || "none") + ")";
@@ -654,9 +723,9 @@
   $("btn-summarize").addEventListener("click", () => {
     const ids = [...document.querySelectorAll(".pick:checked")].map((c) => c.value);
     if (!ids.length) return toast("Tick at least one session first.");
-    startJob("summarize", { ids, backend: backendChoice() });
+    startJob("summarize", { ids, backend: backendChoice(), template: templateChoice() });
   });
-  $("btn-retry").addEventListener("click", () => startJob("retry", { backend: backendChoice() }));
+  $("btn-retry").addEventListener("click", () => startJob("retry", { backend: backendChoice(), template: templateChoice() }));
 
   // ---------------------------------------------------------------- search
   $("search-form").addEventListener("submit", async (e) => {
@@ -671,7 +740,10 @@
       const label = h.note ? h.note.split("/").pop().replace(/\.md$/, "") : h.audio.split("/").pop();
       const text = esc(h.text).replace(/\[([^\]]+)\]/g, "<mark>$1</mark>");
       const stamp = new Date(1000 * (h.start_seconds || 0)).toISOString().substr(11, 8);
-      return `<div class="hit"><div class="hit-top"><a class="wiki" data-note="${esc(h.note || "")}">${esc(label)}</a><span class="chip">${stamp}</span></div><div class="hit-text">${h.speaker ? "<b>" + esc(h.speaker) + ":</b> " : ""}${text}</div></div>`;
+      // The name opens the note at the line that matched; the time also plays from there.
+      const moment = `data-note="${esc(h.note || "")}" data-at="${Number(h.start_seconds) || 0}" data-audio="${esc(h.audio || "")}"`;
+      const time = h.note ? `<a class="chip hit-play" title="Open the note here and play" ${moment} data-playnow="1">${stamp}</a>` : `<span class="chip">${stamp}</span>`;
+      return `<div class="hit"><div class="hit-top"><a class="wiki" ${moment}>${esc(label)}</a>${time}</div><div class="hit-text">${h.speaker ? "<b>" + esc(h.speaker) + ":</b> " : ""}${text}</div></div>`;
     }).join("") + "</div>";
   });
 
@@ -743,7 +815,7 @@
     const transcribing = state.status && state.status.progress && state.status.progress.active;
     if (running && !transcribing) setPill("busy", running.label);
     if (running) setTimeout(pollJobs, 2000);
-    else { state.pollJobs = false; if (document.querySelector("#view-sessions.active")) loadSessions(); refreshStatus(); }
+    else { state.pollJobs = false; if (document.querySelector("#view-sessions.active")) loadSessions(); loadFollowups(); refreshStatus(); }
   }
   function renderJobs() {
     const newest = state.jobs.length ? state.jobs[0].id : null;
@@ -766,14 +838,22 @@
   $("btn-log").addEventListener("click", async () => { try { $("log").textContent = (await api("/api/log?lines=300")).text || "(empty)"; } catch (e) { $("log").textContent = e.message; } });
   $("btn-recordings-refresh").addEventListener("click", () => loadRecordings("recordings-table"));
   document.addEventListener("click", (e) => {
-    const t = e.target.closest("[data-job],[data-cache],[data-goto],[data-open],[data-note],[data-summarize]");
+    const t = e.target.closest("[data-job],[data-cache],[data-goto],[data-open],[data-note],[data-summarize],[data-rename]");
     if (!t) return;
     if (t.dataset.job) startJob(t.dataset.job, {});
     else if (t.dataset.cache) startJob("model-cache", { action: t.dataset.cache, profile: $("cache-profile").value });
     else if (t.dataset.goto) show(t.dataset.goto);
     else if (t.dataset.open) openPath(t.dataset.open);
-    else if (t.dataset.summarize) startJob("summarize", { ids: [t.dataset.summarize], backend: backendChoice() });
-    else if (t.dataset.note !== undefined) { if (t.dataset.note) viewNote(t.dataset.note); }
+    else if (t.dataset.summarize) startJob("summarize", { ids: [t.dataset.summarize], backend: backendChoice(), template: templateChoice() });
+    else if (t.dataset.rename) {
+      const title = prompt("A title for this session", t.dataset.title || "");
+      if (title !== null && title.trim()) startJob("rename", { id: t.dataset.rename, title: title.trim() });
+    }
+    else if (t.dataset.note !== undefined) {
+      if (!t.dataset.note) return;
+      const moment = t.dataset.at === undefined ? null : { audio: t.dataset.audio, at: Number(t.dataset.at), play: !!t.dataset.playnow };
+      viewNote(t.dataset.note, moment);
+    }
   });
   async function openPath(path) {
     try { const r = await api("/api/open", { method: "POST", body: { path } }); toast(r.ok ? "Opened." : (r.error || "Could not open.")); } catch (e) { toast(e.message); }
@@ -781,7 +861,17 @@
 
   // ---------------------------------------------------------------- note viewer
   let currentNote = null;
-  async function viewNote(path) {
+  // Which time link of the open note a search hit points at: the last line of
+  // that recording at or before the hit; on time alone when the note names
+  // its recording differently from the search index (compressed since).
+  function lineFor(links, moment) {
+    for (const sameRecording of [true, false]) {
+      const found = links.filter((a) => (!sameRecording || a.dataset.play === moment.audio) && Number(a.dataset.at) <= moment.at + 0.5).pop();
+      if (found) return found;
+    }
+    return null;
+  }
+  async function viewNote(path, moment) {
     let note;
     try { note = await api("/api/note?path=" + encodeURIComponent(path)); } catch (e) { return toast(e.message); }
     currentNote = note.path;
@@ -790,6 +880,11 @@
     $("drawer-body").innerHTML = (playable ? '<p class="hint playhint">Click a time to play from there.</p>' : "") + markdown(note.text, note);
     $("drawer-body").scrollTop = 0;
     $("drawer").classList.add("open");
+    const line = moment && lineFor([...$("drawer-body").querySelectorAll("a.ts")], moment);
+    if (!line) return;
+    (line.closest("p") || line).classList.add("found");
+    line.scrollIntoView({ block: "center" });
+    if (moment.play) playFrom(line.dataset.play, moment.at);
   }
   function closeDrawer() { $("player").pause(); $("drawer").classList.remove("open"); }
   $("drawer-close").addEventListener("click", closeDrawer);
@@ -866,7 +961,7 @@
   });
 
   // ---------------------------------------------------------------- boot
-  refreshStatus().then(() => { fillBackendPicker(); loadRecordings("home-recordings"); pollJobs(); });
+  refreshStatus().then(() => { fillBackendPicker(); loadRecordings("home-recordings"); loadFollowups(); pollJobs(); });
   setInterval(refreshStatus, 4000);
 })();
 </script>

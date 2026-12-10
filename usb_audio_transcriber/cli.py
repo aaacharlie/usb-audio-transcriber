@@ -8,7 +8,7 @@
     usb-audio-transcriber doctor             check the installation
     usb-audio-transcriber setup              the setup wizard (notes folder, summaries)
     usb-audio-transcriber sessions ...       session notes: list, retry, rebuild,
-                                             summarize, test-backend
+                                             summarize, title, templates, test-backend
     usb-audio-transcriber search WORDS       full-text search across every transcript
     usb-audio-transcriber transcribe --redo NAME | --forget-failures
                                              transcribe a recording again; retry failed ones
